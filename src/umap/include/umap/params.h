@@ -3,16 +3,45 @@
 #ifndef UMAP_PARAMS_H
 #define UMAP_PARAMS_H
 
-#include <ros/ros.h>
+#include <string>
 
 struct umapParams {
-    int max_dist = 5000;
-    int min_dist = 500;
+    // Depth range of the U-map [m] (depth_factor = 1: depth images are in metres).
+    // Keep bin width (max_dist - min_dist) / hist_size = 0.04 m when changing max_dist:
+    // the 9-row blur and the 1.3x box thickness are defined in bins.
+    float max_dist = 7.0f;
+    float min_dist = 0.0f;
     float depth_factor = 1.0f;
-    int hist_size = 150;
+    int hist_size = 175;
+    // Point of interest: slab pixel count >= fy * min_height_m / z_bin (physical, umap_core.h). min_height_m is the
+    // height of the counted (above ground_z_max) part of a structure. 0.3 m: well below a pedestrian (1.6 m counted,
+    // a child ~0.9 m), above ground-removal residue and depth noise (counts of those are < 1 px per 4 cm bin).
+    float min_height_m = 0.30f;
+    // Depth extent of a detected box = robust spread (p10..p90) of its member pixels, floored at this body-depth prior
+    // (the back of an object is never seen by the depth camera); see umap_core.h BoxMembers. 0.4 m = footprint depth of a
+    // walking pedestrian (torso 0.25-0.3 m + arm/leg swing; GT disc radius 0.25): picked from a 0.3/0.4/0.5 replay sweep, it
+    // gives tracker radius 0.22-0.26 m and the smallest radial bias of the box centre (the centre sits half a thickness
+    // behind the front surface).
+    float min_thickness_m = 0.40f;
+    // DEPRECATED, ignored (replaced by min_height_m): per-column normalised fraction and the line-sum test.
     float threshold_point = 0.05f;
     float threshold_line = 5.0f;
+
+    // Minimum line length in the U-map, metric: L(z) = max(min_length_floor_px, fx * min_width_m / z).
+    float min_width_m = 0.20f;
+    int min_length_floor_px = 4;
+    // DEPRECATED, ignored (replaced by min_width_m / min_length_floor_px). Kept so old yaml files
+    // still parse; the node warns when it is set.
     int min_length_line = 30;
+
+    // Ground removal (needs a camera->ground_frame TF at the image stamp; fails loudly if missing).
+    bool ground_removal = true;
+    float ground_z_max = 0.10f;       // m above the ground plane: pixels below are ground
+    std::string ground_frame = "odom";  // z-axis up, ground plane at z = ground_z_offset
+    float ground_z_offset = 0.0f;
+    float tf_timeout_s = 0.1f;        // wait for TF at the image stamp
+    float tf_fatal_after_s = 5.0f;    // ROS_FATAL + shutdown if no TF for this long (wall time)
+
     bool inverse_depth = false;  // 控制是否翻转深度图
     bool enable_horizontal_merge = false;
     int merge_horizontal_gap = 30;

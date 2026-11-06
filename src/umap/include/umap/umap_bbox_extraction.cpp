@@ -1,232 +1,12 @@
 #include "umapProcess.h"
 #include <umap/box_geometry.h>
 
-/// @brief A part of generate 2Dbox from histogram
-UVbox umapProcess::merge_two_UVbox(UVbox father, UVbox son){
-    // merge the bounding box
-    int top =       (father.bb.tl().y < son.bb.tl().y)?father.bb.tl().y:son.bb.tl().y;
-    int left =      (father.bb.tl().x < son.bb.tl().x)?father.bb.tl().x:son.bb.tl().x;
-    int bottom =    (father.bb.br().y > son.bb.br().y)?father.bb.br().y:son.bb.br().y;
-    int right =     (father.bb.br().x > son.bb.br().x)?father.bb.br().x:son.bb.br().x;
-    father.bb = cv::Rect(cv::Point2f(left, top), cv::Point2f(right, bottom));
-    return father;
-}
-
-cv::Rect umapProcess::mergeRects(const cv::Rect& first, const cv::Rect& second) const {
-    const int left = std::min(first.x, second.x);
-    const int top = std::min(first.y, second.y);
-    const int right = std::max(first.x + first.width, second.x + second.width);
-    const int bottom = std::max(first.y + first.height, second.y + second.height);
-    return cv::Rect(left, top, right - left, bottom - top);
-}
-
-int umapProcess::computeAdaptiveMergeGap(const cv::Rect& first, const cv::Rect& second) const {
-    if (!params_.enable_adaptive_horizontal_merge || params_.hist_size <= 0) {
-        return params_.merge_horizontal_gap;
-    }
-
-    const float first_center_row = first.y + first.height * 0.5f;
-    const float second_center_row = second.y + second.height * 0.5f;
-    const float average_center_row = 0.5f * (first_center_row + second_center_row);
-    const float normalized_depth_ratio = std::max(0.0f, std::min(1.0f, average_center_row / static_cast<float>(params_.hist_size)));
-
-    const float near_ratio = std::max(0.0f, std::min(1.0f, params_.adaptive_merge_near_ratio));
-    const float far_ratio = std::max(near_ratio, std::min(1.0f, params_.adaptive_merge_far_ratio));
-    const int min_gap = std::min(params_.adaptive_merge_min_gap, params_.adaptive_merge_max_gap);
-    const int max_gap = std::max(params_.adaptive_merge_min_gap, params_.adaptive_merge_max_gap);
-
-    if (normalized_depth_ratio <= near_ratio) {
-        return max_gap;
-    }
-
-    if (normalized_depth_ratio >= far_ratio) {
-        return min_gap;
-    }
-
-    const float transition = (normalized_depth_ratio - near_ratio) / std::max(1e-6f, far_ratio - near_ratio);
-    const float interpolated_gap = max_gap - transition * static_cast<float>(max_gap - min_gap);
-    return static_cast<int>(std::round(interpolated_gap));
-}
-
-bool umapProcess::shouldMergeUVBoxes(const cv::Rect& first, const cv::Rect& second) const {
-    const int first_right = first.x + first.width;
-    const int second_right = second.x + second.width;
-
-    int horizontal_gap = 0;
-    if (first_right < second.x) {
-        horizontal_gap = second.x - first_right;
-    } else if (second_right < first.x) {
-        horizontal_gap = first.x - second_right;
-    }
-
-    const int effective_horizontal_gap = computeAdaptiveMergeGap(first, second);
-    if (horizontal_gap > effective_horizontal_gap) {
-        return false;
-    }
-
-    const int overlap_top = std::max(first.y, second.y);
-    const int overlap_bottom = std::min(first.y + first.height, second.y + second.height);
-    const int overlap_height = std::max(0, overlap_bottom - overlap_top);
-    const int min_height = std::max(1, std::min(first.height, second.height));
-    const float vertical_overlap_ratio = static_cast<float>(overlap_height) / static_cast<float>(min_height);
-
-    const float first_center_y = first.y + first.height * 0.5f;
-    const float second_center_y = second.y + second.height * 0.5f;
-    const float center_row_gap = std::abs(first_center_y - second_center_y);
-
-    return vertical_overlap_ratio >= params_.merge_min_vertical_overlap_ratio ||
-           center_row_gap <= params_.merge_max_row_gap;
-}
-
-void umapProcess::mergeNearbyUVBoxes() {
-    if (bounding_box_U.size() < 2) {
-        return;
-    }
-
-    bool merged_in_pass = true;
-    while (merged_in_pass) {
-        merged_in_pass = false;
-        std::vector<cv::Rect> merged_boxes;
-        std::vector<bool> consumed(bounding_box_U.size(), false);
-
-        for (size_t i = 0; i < bounding_box_U.size(); ++i) {
-            if (consumed[i]) {
-                continue;
-            }
-
-            cv::Rect current = bounding_box_U[i];
-            consumed[i] = true;
-
-            bool expanded = true;
-            while (expanded) {
-                expanded = false;
-                for (size_t j = i + 1; j < bounding_box_U.size(); ++j) {
-                    if (consumed[j]) {
-                        continue;
-                    }
-
-                    if (shouldMergeUVBoxes(current, bounding_box_U[j])) {
-                        current = mergeRects(current, bounding_box_U[j]);
-                        consumed[j] = true;
-                        merged_in_pass = true;
-                        expanded = true;
-                    }
-                }
-            }
-
-            merged_boxes.push_back(current);
-        }
-
-        bounding_box_U = merged_boxes;
-    }
-}
-
-/// @brief Extract bounding boxes from HISTOGRAM matrix, store in class variable bounding_box_U
+/// @brief Extract bounding boxes from HISTOGRAM matrix, store in class variable bounding_box_U.
+///        Line length threshold is metric (umap_core.h: minLineLengthPx).
 /// @param hist_matrix
 void umapProcess::extract_bb(cv::Mat& hist_matrix){
-        // initialize a mask
-        std::vector<std::vector<int>> mask(hist_matrix.rows, std::vector<int>(hist_matrix.cols, 0));
-
-        // initialize parameters for extraction
-        float u_min = params_.threshold_point;  // Adjust this threshold to work with unnormalized values
-        float sum_line = 0;
-        float max_line = 0;
-        int length_line = 0;
-        int seg_id = 0;
-
-        std::vector<UVbox> UVboxes;
-
-        for (int row = 0; row < hist_matrix.rows; row++){
-
-            for (int col = 0; col < hist_matrix.cols; col++){
-                if (hist_matrix.at<float>(row, col) >= u_min){
-                    // ROS_INFO_STREAM("Valid point found!");
-                    length_line++; // line is horizontal
-                    sum_line += hist_matrix.at<float>(row,col);
-                    max_line = std::max(max_line, hist_matrix.at<float>(row,col));
-                }
-                if (hist_matrix.at<float>(row, col) < u_min || col == hist_matrix.cols - 1){
-                    // Meet the first non-interest point OR meet the end of row
-                    // Thus should end sum 'length_line'
-
-                    // is end of the row
-                    col = (col == hist_matrix.cols - 1)? col + 1:col;
-
-                    // is good line candidate (length and sum)
-                    // ROS_INFO_STREAM("length_line: " << length_line << "\n");
-                    // ROS_INFO_STREAM("max_line: " << max_line << "\n");
-                    if(length_line > params_.min_length_line && sum_line > params_.threshold_line * max_line)
-                    {
-                        seg_id++;
-                        UVboxes.push_back(UVbox(seg_id, row, col-length_line, col-1));
-                        // ROS_INFO_STREAM("UVboxes pushback: " << seg_id << "\n");
-                        // overwrite the mask with segementation id
-                        for(int c = col-length_line; c < col; c++)
-                        {
-                            mask[row][c] = seg_id;
-                        }
-
-                        // when current row is not first row, we need to merge neighbour segementation
-                        if(row != 0){
-                            // merge all parents
-                            for(int c = col - length_line; c < col - 1; c++){
-                                if(mask[row - 1][c] != 0) // 像素头顶上的位置有意义
-                                {
-                                    // initially, toppest parent id is just seg id.
-                                    // mask stores seg_ids
-                                    if(UVboxes[mask[row - 1][c] - 1].toppest_parent_id < UVboxes.back().toppest_parent_id) // seg_id从1开始计
-                                    {
-                                        UVboxes.back().toppest_parent_id = UVboxes[mask[row - 1][c] - 1].toppest_parent_id;
-                                    }
-                                    else
-                                    {
-                                        int temp = UVboxes[mask[row - 1][c] - 1].toppest_parent_id;
-                                        for(size_t b = 0; b < UVboxes.size(); b++)
-                                        {
-                                            UVboxes[b].toppest_parent_id = (UVboxes[b].toppest_parent_id == temp)?UVboxes.back().toppest_parent_id:UVboxes[b].toppest_parent_id;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    sum_line = 0;
-                    max_line = 0;
-                    length_line = 0;
-                }
-            }
-        }
-        // group lines into boxes
-        this->bounding_box_U.clear();
-        // merge boxes with same toppest parent
-        // ROS_INFO_STREAM("UVBOXES size: " << UVboxes.size() << "\n");
-        for(size_t b = 0; b < UVboxes.size(); b++)
-        {
-            // ROS_INFO_STREAM(UVboxes[b].id);
-
-            if(UVboxes[b].id == UVboxes[b].toppest_parent_id)
-            {
-                // ROS_INFO_STREAM("\nUVboxes[b].id == UVboxes[b].toppest_parent_id");
-                for(size_t s = b + 1; s < UVboxes.size(); s++)
-                {
-                    if(UVboxes[s].toppest_parent_id == UVboxes[b].id)
-                    {
-                        UVboxes[b] = merge_two_UVbox(UVboxes[b], UVboxes[s]);
-                    }
-                }
-                // check box's size
-                if(UVboxes[b].bb.area() >= 0)
-                {
-                    this->bounding_box_U.push_back(UVboxes[b].bb);
-                    // printf("bbox_U [b] %d",UVboxes[b].bb.tl().y);
-                }
-            }
-        }
-
-        if (params_.enable_horizontal_merge) {
-            mergeNearbyUVBoxes();
-        }
-    }
+    this->bounding_box_U = umap::extractUVBoxes(hist_matrix, params_);
+}
 
 
 /// @brief  Extract 2D bounding boxes from depth/RGB image and store in bounding_box_D
@@ -248,30 +28,16 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
     for(const auto& bb_U : bounding_box_U) {
         // Find corresponding 3D vertical range
         // 找到histogram中UVbox对应的3D垂直范围
-        float bin_width = (params_.max_dist - params_.min_dist) / (params_.hist_size*1.0);
-        float depth_in_near = params_.min_dist + bb_U.y * bin_width;
-        float depth_in_far = depth_in_near + bb_U.height * bin_width * 1.3;
+        // Member pixels of this box (non-ground pixels of its columns inside the detected slab): vertical
+        // extent and robust depth extent (umap_core.h: boxMembers; A8, replaces the blur-widened bin range).
+        umap::BoxMembers mem;
+        const int x_start = std::max(0, bb_U.x);
+        const int x_end = std::min(depth_val.cols, bb_U.x + bb_U.width);
+        const bool has_extent = umap::boxMembers(depth_val, current_ground_mask_, bb_U, params_, mem);
+        const int y_up = mem.y_up, y_down = mem.y_down;
+        float depth_in_near = mem.d_front, depth_in_far = mem.d_front + mem.thickness;
 
-        // Vertical range detection in RGB image
-        int y_up = current_rgb_.rows, y_down = 0;
-        int x_start = std::max(0, bb_U.x);
-        int x_end = std::min(current_rgb_.cols, bb_U.x + bb_U.width);
-
-        if (x_start < depth_val.cols && x_end > 0) {
-            for(int i = x_start; i < x_end; i++) {
-                for(int j = 0; j < current_rgb_.rows && j < depth_val.rows; j++) {
-                    if (i < depth_val.cols) {
-                        float depth = depth_val.at<float>(j, i);
-                        if (std::isfinite(depth) && depth >= depth_in_near && depth <= depth_in_far) {
-                            y_up = std::min(y_up, j);
-                            y_down = std::max(y_down, j);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (y_up < y_down) {
+        if (has_extent) {
             // Keep the 2D list index-aligned with the 3D list: drop exactly
             // the boxes extract_3Dbox() drops (non-physical geometry, e.g.
             // depth_in_near == 0), since downstream indexes both by box id.
@@ -332,30 +98,16 @@ void umapProcess::extract_3Dbox(const ros::Time& stamp, const cv::Mat& depth_val
 
     for (const auto& bb_U : bounding_box_U) {
         // Find corresponding 3D vertical range
-        float bin_width = (params_.max_dist - params_.min_dist) / (params_.hist_size*1.0);
-        float depth_in_near = params_.min_dist + bb_U.y * bin_width;
-        float depth_in_far = depth_in_near + bb_U.height * bin_width * 1.3;
+        // Member pixels of this box (non-ground pixels of its columns inside the detected slab): vertical
+        // extent and robust depth extent (umap_core.h: boxMembers; A8, replaces the blur-widened bin range).
+        umap::BoxMembers mem;
+        const int x_start = std::max(0, bb_U.x);
+        const int x_end = std::min(depth_val.cols, bb_U.x + bb_U.width);
+        const bool has_extent = umap::boxMembers(depth_val, current_ground_mask_, bb_U, params_, mem);
+        const int y_up = mem.y_up, y_down = mem.y_down;
+        float depth_in_near = mem.d_front, depth_in_far = mem.d_front + mem.thickness;
 
-        // Vertical range detection in RGB image
-        int y_up = current_rgb_.rows, y_down = 0;
-        int x_start = std::max(0, bb_U.x);
-        int x_end = std::min(current_rgb_.cols, bb_U.x + bb_U.width);
-
-        if (x_start < depth_val.cols && x_end > 0) { // if valid
-            for(int i = x_start; i < x_end; i++) {
-                for(int j = 0; j < current_rgb_.rows && j < depth_val.rows; j++) {
-                    if (i < depth_val.cols) {
-                        float depth = depth_val.at<float>(j, i);
-                        if (std::isfinite(depth) && depth >= depth_in_near && depth <= depth_in_far) {
-                            y_up = std::min(y_up, j);
-                            y_down = std::max(y_down, j);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (y_up < y_down) {
+        if (has_extent) {
             // 1. 生成3D box
             box3D curr_box;
 

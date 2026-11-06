@@ -1,16 +1,20 @@
 umap_node:
   # Processing parameters
-  threshold_point: 0.005 # 0.035 # 0.05
-  threshold_line: 3.0 # 3.0good
-  min_length_line: 20
+  min_height_m: 0.30 # physical point of interest (slab count >= fy*min_height_m/z); replaces threshold_point/threshold_line
+  min_thickness_m: 0.40
+  min_width_m: 0.20 # metric line length: max(min_length_floor_px, fx * min_width_m / z); replaces min_length_line (px)
+  min_length_floor_px: 4
   row_downsample: 1 # useless param
  
   # Depth parameters
   max_dist: 10.0 # 及时修改 否则会导致直方图全为0(出现在分母)
   min_dist: 0.0
-  hist_size: 150
+  hist_size: 250 # bin width (max_dist - min_dist) / hist_size = 0.04 m
   depth_factor: 1.0 # Real depth = value / depth_factor
   inverse_depth: false
+  ground_removal: true
+  ground_z_max: 0.10
+  ground_frame: "odom"
 
   # Camera parameters
   camera:

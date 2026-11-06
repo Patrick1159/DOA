@@ -11,6 +11,9 @@
 */
 #include "umapType.h"
 #include "params.h"
+#include "umap_core.h"
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -49,6 +52,13 @@ private:
     
     std::map<int, std::vector<TrackedCentroid>> centroid_history_; // bbox_id -> history
 
+    // Ground plane from TF (camera -> params_.ground_frame at the image stamp)
+    tf2_ros::Buffer tf_buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
+    ros::WallTime tf_fail_since_;
+    bool tf_failing_ = false;
+    cv::Mat current_ground_mask_; // CV_8UC1, 255 = ground pixel (empty if ground removal is off)
+
 public:
     umapProcess();
 
@@ -64,13 +74,12 @@ public:
     cv::Mat generateHistogramMatrix(const cv::Mat& depth_val);
 
     void applyGaussianBlur(cv::Mat& hist_matrix);
-    UVbox merge_two_UVbox(UVbox father, UVbox son); // A part of generate 2Dbox from histogram(extract_bb)
-    cv::Rect mergeRects(const cv::Rect& first, const cv::Rect& second) const;
-    int computeAdaptiveMergeGap(const cv::Rect& first, const cv::Rect& second) const;
-    bool shouldMergeUVBoxes(const cv::Rect& first, const cv::Rect& second) const;
-    void mergeNearbyUVBoxes();
 
-    void extract_bb(cv::Mat& hist_matrix);
+    /// Camera -> ground TF at `header.stamp`. Returns false (and logs loudly) if unavailable;
+    /// shuts the node down after params_.tf_fatal_after_s without a transform.
+    bool lookupGroundPlane(const std_msgs::Header& header, umap::GroundPlane& ground);
+
+    void extract_bb(cv::Mat& hist_matrix); // U-map boxes (umap_core.h: extractUVBoxes)
     
     void extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_val);
     void visualize_rgb_bboxes(const ros::Time& stamp, const cv::Mat& depth_val);

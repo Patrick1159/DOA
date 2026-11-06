@@ -1,16 +1,28 @@
 umap_node:
   # Processing parameters
-  threshold_point: 0.03 # 0.035 # 0.05
-  threshold_line: 2.0 # 3.0good
-  min_length_line: 30
+  # Point of interest (umap_core.h): U-map slab pixel count >= fy * min_height_m / z_bin (Lin, Zhu, Alonso-Mora ICRA 2020).
+  # Replaces threshold_point (per-column fraction, clutter dependent) and threshold_line (pixel run-sum test): both ignored.
+  min_height_m: 0.30 # counted height (above ground_z_max): pedestrian 1.6 m (5x margin), child ~0.9 m; ground residue / noise < 1 px per bin.
+  # Bag-replay sweep 0.2..1.0: hit rate >= 0.96 for 0.2-0.6 beyond 1 m, lower values recover the last 0.6 m (vertical FOV), false detections unchanged
+  # Minimum U-map line length is METRIC (umap_core.h): L(z) = max(min_length_floor_px, fx * min_width_m / z).
+  # Replaces the pixel threshold min_length_line (30 px, tuned for fx 554: cut-off 3.4 m for a 0.3 m body at fx 337).
+  min_thickness_m: 0.40 # box depth extent: p10..p90 spread of member pixels, floored at this body-depth prior (back of an object is unseen)
+  min_width_m: 0.20 # below the thinnest pedestrian side profile (~0.25-0.3 m)
+  min_length_floor_px: 4
   row_downsample: 1 # useless param
  
   # Depth parameters
-  max_dist: 6.0 # 及时修改 否则会导致直方图全为0(出现在分母)
+  max_dist: 7.0 # = camera / tracker range in the scenes. 及时修改 否则会导致直方图全为0(出现在分母)
   min_dist: 0.0
-  hist_size: 150
+  hist_size: 175 # keep the bin width (max_dist - min_dist) / hist_size = 0.04 m (blur and box thickness are in bins)
   depth_factor: 1.0 # Real depth = value / depth_factor
   inverse_depth: false
+
+  # Ground removal before the histogram (needs TF camera -> ground_frame at the image stamp; fails loudly if missing)
+  ground_removal: true
+  ground_z_max: 0.10 # m above the ground plane; pixels below are excluded from the histogram and its normalisation
+  ground_frame: "odom" # z up, ground at z = ground_z_offset
+  ground_z_offset: 0.0
 
   # Camera parameters
   camera_frame: "d435_color_optical_frame"

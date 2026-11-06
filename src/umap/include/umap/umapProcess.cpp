@@ -17,13 +17,32 @@ umapProcess::umapProcess() {
     marker_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("/umap/visualization/3D_bounding_boxes", 10);
 
     // Get params from params server
-    nh_.param("umap_node/threshold_point", params_.threshold_point, 3.0f);
-    nh_.param("umap_node/hist_size", params_.hist_size, 150);
+    nh_.param("umap_node/min_height_m", params_.min_height_m, 0.30f);
+    nh_.param("umap_node/min_thickness_m", params_.min_thickness_m, 0.40f);
+    for (const char* dep : {"threshold_point", "threshold_line"}) {
+        if (nh_.hasParam(std::string("umap_node/") + dep)) {
+            ROS_WARN("[umap] param umap_node/%s is DEPRECATED and IGNORED; points of interest are physical now: "
+                     "slab pixel count >= fy*min_height_m/z with min_height_m=%.2f m (the line-sum test is dropped)",
+                     dep, params_.min_height_m);
+        }
+    }
+    nh_.param("umap_node/hist_size", params_.hist_size, 175);
     nh_.param("umap_node/depth_factor", params_.depth_factor, 1.0f);
-    nh_.param("umap_node/min_dist", params_.min_dist, 400);
-    nh_.param("umap_node/max_dist", params_.max_dist, 5000);
-    nh_.param("umap_node/threshold_line", params_.threshold_line, 5.0f);
-    nh_.param("umap_node/min_length_line", params_.min_length_line, 10);
+    nh_.param("umap_node/min_dist", params_.min_dist, 0.0f);
+    nh_.param("umap_node/max_dist", params_.max_dist, 7.0f);
+    nh_.param("umap_node/min_width_m", params_.min_width_m, 0.20f);
+    nh_.param("umap_node/min_length_floor_px", params_.min_length_floor_px, 4);
+    if (nh_.hasParam("umap_node/min_length_line")) {
+        ROS_WARN("[umap] param umap_node/min_length_line (pixels) is DEPRECATED and IGNORED; the minimum line "
+                 "length is metric now: max(min_length_floor_px=%d, fx*min_width_m/z) with min_width_m=%.2f m",
+                 params_.min_length_floor_px, params_.min_width_m);
+    }
+    nh_.param("umap_node/ground_removal", params_.ground_removal, true);
+    nh_.param("umap_node/ground_z_max", params_.ground_z_max, 0.10f);
+    nh_.param("umap_node/ground_frame", params_.ground_frame, std::string("odom"));
+    nh_.param("umap_node/ground_z_offset", params_.ground_z_offset, 0.0f);
+    nh_.param("umap_node/tf_timeout_s", params_.tf_timeout_s, 0.1f);
+    nh_.param("umap_node/tf_fatal_after_s", params_.tf_fatal_after_s, 5.0f);
     nh_.param("umap_node/inverse_depth", params_.inverse_depth, false);
     nh_.param("umap_node/enable_horizontal_merge", params_.enable_horizontal_merge, false);
     nh_.param("umap_node/merge_horizontal_gap", params_.merge_horizontal_gap, 30);
@@ -40,6 +59,19 @@ umapProcess::umapProcess() {
     nh_.param("umap_node/camera/fy", params_.fy, 525.0f);
     nh_.param("umap_node/camera/px", params_.px, 319.5f);
     nh_.param("umap_node/camera/py", params_.py, 239.5f);
+
+    if (params_.ground_removal) {
+        tf_listener_.reset(new tf2_ros::TransformListener(tf_buffer_));
+    }
+    ROS_INFO("[umap] range %.1f..%.1f m, %d bins (bin %.3f m), min line length max(%d px, fx*%.2f m/z) "
+             "[%.0f px at 3 m, %.0f px at 7 m], point of interest: slab count >= fy*%.2f m/z [%.0f px at 3 m, %.0f px at 7 m], ground removal %s (z < %.2f m above %s)",
+             params_.min_dist, params_.max_dist, params_.hist_size, umap::binWidthM(params_),
+             params_.min_length_floor_px, params_.min_width_m,
+             std::max<float>(params_.min_length_floor_px, params_.fx * params_.min_width_m / 3.0f),
+             std::max<float>(params_.min_length_floor_px, params_.fx * params_.min_width_m / 7.0f),
+             params_.min_height_m, params_.fy * params_.min_height_m / 3.0f, params_.fy * params_.min_height_m / 7.0f,
+             params_.ground_removal ? "ON" : "OFF", params_.ground_z_max,
+             params_.ground_frame.c_str());
 
     ROS_INFO("Umap Process Node Initialized.");
 }
@@ -82,6 +114,15 @@ void umapProcess::syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, cons
         current_depth_ = depth_val.clone();
         current_rgb_ = rgb_img.clone();
 
+        // Ground plane from TF at the image stamp (fail loudly: no silent fallback to "no ground removal")
+        current_ground_mask_.release();
+        if (params_.ground_removal) {
+            umap::GroundPlane ground;
+            if (!lookupGroundPlane(depth_msg->header, ground)) return;  // logged, frame skipped
+            current_ground_mask_ = umap::groundMask(depth_val, params_.fx, params_.fy, params_.px, params_.py,
+                                                    ground, params_.ground_z_max);
+        }
+
         // Main Image Process
         ROS_INFO_STREAM("\033[30;43m[UMAP Module] Processing frame " << current_frame_++ << "\033[0m");
         cv::Mat hist_matrix = generateHistogramMatrix(depth_val);
@@ -107,41 +148,49 @@ void umapProcess::syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, cons
 }
 
 
-/// @brief: Generate histogram matrix from depth image
-/// @param: cv::Mat& depth_val
-/// @return: cv::Mat& hist_matrix
+/// @brief: Generate histogram matrix from depth image (ground pixels excluded, see umap_core.h)
 cv::Mat umapProcess::generateHistogramMatrix(const cv::Mat& depth_val){
-    cv::Mat hist_matrix = cv::Mat::zeros(params_.hist_size, depth_val.cols,  CV_32F);
-    for (int col_idx = 0; col_idx < depth_val.cols; col_idx++) {
-        std::vector<float> valid_col;
-        for (int row = 0; row < depth_val.rows; row++) {
-            float depth = depth_val.at<float>(row, col_idx);
-            if (std::isfinite(depth) && depth > params_.min_dist && depth < params_.max_dist) {
-                valid_col.push_back(depth);
-            }
-        }
-
-        if (valid_col.empty()) continue;
-
-        std::vector<int> hist(params_.hist_size, 0);
-        for (float depth : valid_col) {
-            int bin_idx = static_cast<int>((depth - params_.min_dist) / (params_.max_dist - params_.min_dist) * params_.hist_size);
-            if (bin_idx >= 0 && bin_idx < params_.hist_size) {
-                hist[bin_idx]++;
-            }
-        }
-
-        for (int bin_idx = 0; bin_idx < params_.hist_size; bin_idx++) {
-            hist_matrix.at<float>(bin_idx, col_idx) = static_cast<float>(hist[bin_idx]) / valid_col.size();
-        }
-    }
-    return hist_matrix;
+    return umap::generateHistogram(depth_val, current_ground_mask_, params_);
 }
 
 
 /// @brief: Apply Gaussian blur to histogram matrix
 void umapProcess::applyGaussianBlur(cv::Mat& hist_matrix){
-    cv::GaussianBlur(hist_matrix, hist_matrix, cv::Size(5, 9), 10, 10);
+    umap::blurHistogram(hist_matrix);
+}
+
+
+/// @brief Camera -> ground-frame transform at the image stamp -> GroundPlane
+bool umapProcess::lookupGroundPlane(const std_msgs::Header& header, umap::GroundPlane& ground) {
+    std::string err;
+    geometry_msgs::TransformStamped tf;
+    try {
+        tf = tf_buffer_.lookupTransform(params_.ground_frame, header.frame_id, header.stamp,
+                                        ros::Duration(params_.tf_timeout_s));
+    } catch (const tf2::TransformException& e) {
+        err = e.what();
+    }
+    if (err.empty()) {
+        const auto& q = tf.transform.rotation;
+        ground = umap::groundPlaneFromTf(q.x, q.y, q.z, q.w, tf.transform.translation.z, params_.ground_z_offset);
+        if (!ground.valid) err = "non-finite transform";
+    }
+    if (!err.empty()) {
+        if (!tf_failing_) { tf_failing_ = true; tf_fail_since_ = ros::WallTime::now(); }
+        const double failing_s = (ros::WallTime::now() - tf_fail_since_).toSec();
+        ROS_ERROR_THROTTLE(1.0, "[umap] ground removal needs TF %s <- %s at the image stamp %.3f, frame SKIPPED "
+                                "(no TF for %.1f s): %s", params_.ground_frame.c_str(), header.frame_id.c_str(),
+                           header.stamp.toSec(), failing_s, err.c_str());
+        if (failing_s > params_.tf_fatal_after_s) {
+            ROS_FATAL("[umap] no TF %s <- %s for %.1f s: ground removal cannot run. Fix the TF tree or set "
+                      "umap_node/ground_removal: false explicitly. Shutting down.", params_.ground_frame.c_str(),
+                      header.frame_id.c_str(), failing_s);
+            ros::shutdown();
+        }
+        return false;
+    }
+    tf_failing_ = false;
+    return true;
 }
 
 
