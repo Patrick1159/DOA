@@ -62,6 +62,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #include <umap/box_geometry.h>
@@ -121,6 +122,56 @@ inline cv::Mat groundMask(const cv::Mat& depth, float fx, float fy, float px, fl
         }
     }
     return mask;
+}
+
+// ---------------------------------------------------------------------------
+// Static-channel point cloud (voxel-downsampled depth points, camera frame)
+// ---------------------------------------------------------------------------
+//
+// The planner's static channel (costmap -> half-spaces) is built from PERCEPTION only. The ground mask above already
+// splits the depth pixels into ground / non-ground, so the same split gives the two inputs of a costmap obstacle layer:
+//   non-ground points : marking + clearing (obstacles)
+//   ground points     : clearing only (free floor seen by the camera; without them a cell marked by a point that has
+//                       since moved away would only be cleared if a non-ground point happens to lie behind it)
+// Points are the pinhole back-projection of valid pixels with min_z <= z <= max_z (axial depth), averaged per voxel
+// (cubic voxels of side `voxel`, camera frame) so the cloud size is bounded by the surface area, not the pixel count.
+
+/// Back-project the pixels with `ground_mask(v,u) != 0` equal to `want_ground` (an empty mask means "no ground":
+/// every valid pixel is non-ground, no ground pixel exists) and average them per voxel.
+/// @param stride  use every `stride`-th pixel in both directions
+inline std::vector<cv::Point3f> depthVoxelPoints(const cv::Mat& depth, const cv::Mat& ground_mask, bool want_ground,
+                                                 float fx, float fy, float px, float py, float min_z, float max_z,
+                                                 float voxel, int stride = 1) {
+    struct Acc { double x = 0, y = 0, z = 0; int n = 0; };
+    std::unordered_map<long long, Acc> cells;
+    std::vector<cv::Point3f> out;
+    if (depth.empty() || voxel <= 0.f) return out;
+    const bool use_mask = !ground_mask.empty();
+    if (!use_mask && want_ground) return out;
+    stride = std::max(1, stride);
+    cells.reserve(4096);
+    const float inv = 1.f / voxel;
+    for (int v = 0; v < depth.rows; v += stride) {
+        const float* d = depth.ptr<float>(v);
+        const uchar* m = use_mask ? ground_mask.ptr<uchar>(v) : nullptr;
+        for (int u = 0; u < depth.cols; u += stride) {
+            const float z = d[u];
+            if (!std::isfinite(z) || z < min_z || z > max_z || z <= 0.f) continue;
+            if (use_mask && ((m[u] != 0) != want_ground)) continue;
+            const float x = (u - px) * z / fx, y = (v - py) * z / fy;
+            const long long key = (static_cast<long long>(std::floor(x * inv) + 4096) << 40) ^
+                                  (static_cast<long long>(std::floor(y * inv) + 4096) << 20) ^
+                                  static_cast<long long>(std::floor(z * inv) + 4096);
+            Acc& a = cells[key];
+            a.x += x; a.y += y; a.z += z; ++a.n;
+        }
+    }
+    out.reserve(cells.size());
+    for (const auto& kv : cells) {
+        const Acc& a = kv.second;
+        out.emplace_back(static_cast<float>(a.x / a.n), static_cast<float>(a.y / a.n), static_cast<float>(a.z / a.n));
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------

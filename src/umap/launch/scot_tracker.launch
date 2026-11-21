@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- SCOT v2 tracker (D1): /umap/3D_bounding_boxes -> /scot/tracks (+ legacy /scot/tracker_details) -->
+    <arg name="use_sim_time" default="true" />
+    <arg name="params" default="$(find umap)/config/scot_tracker.yaml" />
+    <arg name="output" default="screen" />
+
+    <param name="/use_sim_time" value="$(arg use_sim_time)" />
+
+    <node pkg="umap" type="scot_tracker" name="scot_tracker" output="$(arg output)">
+        <rosparam command="load" file="$(arg params)" />
+    </node>
+</launch>

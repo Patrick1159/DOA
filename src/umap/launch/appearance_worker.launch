@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- SCOT v2 appearance worker (D2-B): /scot/appearance_request -> /scot/appearance_result.
+         Runs in the py3.9 perception env (torch + CLIP), like the v1 clip node.
+         Publishes the latched /scot/appearance_ready (Bool) after warm-up; wait for it instead of sending dummy requests. -->
+    <arg name="rgb_topic" default="/d400/color/image_raw" />
+    <arg name="depth_topic" default="/d400/aligned_depth_to_color/image_raw" />
+    <arg name="params" default="$(find umap)/config/appearance_worker.yaml" />
+    <arg name="use_sim_time" default="true" />
+    <arg name="output" default="screen" />
+
+    <param name="/use_sim_time" value="$(arg use_sim_time)" />
+
+    <node pkg="umap" type="appearance_worker.py" name="appearance_worker" output="$(arg output)"
+          launch-prefix="$(optenv SCOT_PERCEPTION_PY python3)">
+        <rosparam command="load" file="$(arg params)" />
+        <param name="rgb_topic" value="$(arg rgb_topic)" />
+        <param name="depth_topic" value="$(arg depth_topic)" />
+    </node>
+</launch>

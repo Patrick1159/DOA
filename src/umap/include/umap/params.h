@@ -42,6 +42,14 @@ struct umapParams {
     float tf_timeout_s = 0.1f;        // wait for TF at the image stamp
     float tf_fatal_after_s = 5.0f;    // ROS_FATAL + shutdown if no TF for this long (wall time)
 
+    // Static channel clouds (planner static obstacles from perception only). Off by default; see umap_core.h depthVoxelPoints.
+    bool static_cloud_enable = false;
+    float static_cloud_voxel_m = 0.05f;         // non-ground points (marking + clearing)
+    float static_cloud_ground_voxel_m = 0.10f;  // ground points (clearing only)
+    int static_cloud_stride = 2;                // use every 2nd pixel (both directions)
+    std::string static_cloud_topic = "/umap/nonground_points";
+    std::string static_cloud_ground_topic = "/umap/ground_points";
+
     bool inverse_depth = false;  // 控制是否翻转深度图
     bool enable_horizontal_merge = false;
     int merge_horizontal_gap = 30;

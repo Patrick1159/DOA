@@ -326,6 +326,31 @@ int main() {
     report("A8 visible depth spread measured: slanted face spanning 0.4 m -> thickness 0.4 +-0.1 m", ok12, s12.c_str());
   }
 
+
+  // ---- static-channel clouds (depthVoxelPoints) ----
+  {
+    umapParams p = arenaParams(337.2f);
+    cv::Mat d = render(p.fx, {Ped{0.f, 4.f, 0.3f, 1.7f, false}});
+    cv::Mat gm = groundMask(d, p.fx, p.fy, p.px, p.py, levelGround(), 0.10f);
+    auto ng = depthVoxelPoints(d, gm, false, p.fx, p.fy, p.px, p.py, 0.f, 7.f, 0.05f, 1);
+    auto gr = depthVoxelPoints(d, gm, true, p.fx, p.fy, p.px, p.py, 0.f, 7.f, 0.10f, 2);
+    // non-ground = the pedestrian only (flat floor): lateral |x| <= 0.15 + voxel, depth 4 m, height above floor >= 0.1
+    bool ok_ng = !ng.empty(), ok_gr = !gr.empty();
+    for (const auto& q : ng) ok_ng = ok_ng && std::fabs(q.x) <= 0.2f && std::fabs(q.z - 4.f) < 0.06f && (kCamH - q.y) >= 0.05f;
+    // ground points: camera-frame height below the camera by ~kCamH (y = +kCamH), within range
+    for (const auto& q : gr) ok_gr = ok_gr && std::fabs(q.y - kCamH) < 0.12f && q.z <= 7.f;
+    // voxel bound: ped face 0.3 x 1.7 m -> <= (0.3/0.05+2)*(1.7/0.05+2) voxels
+    std::snprintf(buf, sizeof buf, "nonground %zu, ground %zu", ng.size(), gr.size());
+    report("S1 non-ground cloud = pedestrian only, ground cloud = floor", ok_ng && ok_gr && ng.size() < 300 && gr.size() > 100, buf);
+    // voxel merge: a coarser voxel gives fewer points; an empty mask means everything is non-ground
+    auto ng2 = depthVoxelPoints(d, gm, false, p.fx, p.fy, p.px, p.py, 0.f, 7.f, 0.2f, 1);
+    auto all = depthVoxelPoints(d, cv::Mat(), false, p.fx, p.fy, p.px, p.py, 0.f, 7.f, 0.05f, 2);
+    auto none = depthVoxelPoints(d, cv::Mat(), true, p.fx, p.fy, p.px, p.py, 0.f, 7.f, 0.05f, 2);
+    report("S2 coarser voxel -> fewer points; no mask: all non-ground, no ground", ng2.size() < ng.size() && all.size() > ng.size() && none.empty());
+    auto far = depthVoxelPoints(d, gm, false, p.fx, p.fy, p.px, p.py, 0.f, 3.f, 0.05f, 1);
+    report("S3 range cut (max_z 3 m): the 4 m pedestrian is gone", far.empty());
+  }
+
   std::printf("%s\n", g_fail ? "SOME TESTS FAILED" : "ALL PASSED");
   return g_fail ? 1 : 0;
 }
