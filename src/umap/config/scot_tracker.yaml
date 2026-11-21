@@ -157,3 +157,29 @@ freespace:
   det_stride: 2       # [px] pixel step inside a detection box (cost)
   eps: 0.05           # [-] probability that a frame's D / S label is wrong; L = ln((1-eps)/eps). Fixed before any run, never tuned
   fp_k: 2.4477        # [-] sqrt(chi^2_2 0.95): footprint uncertainty radius factor
+
+# --- mover test selection (mover_test; variant yaml v4 sets dodt_vote) ---
+# glrt: the GLRT on the detection centroids + hysteresis above (default, unchanged).
+# dodt_vote: the mover flag is DODT's point-level dynamic decision (Xu et al., onboard_detector commit 4b4be99e,
+#   dynamicDetector.cpp classificationCB lines 644-760, isInFov 1906-1925; transcribed in include/umap/scot/dodt_vote.h with its deviations).
+#   The GLRT and its hysteresis (motion_chi2, v_floor, n_on, t_on, n_off) are not used; association, existence, export and
+#   prediction are unchanged. The flag is re-evaluated only on frames with an associated detection, so a coasting track keeps its last decision.
+mover_test: glrt
+dodt_vote:
+  # Classification parameters = the Arena DODT baseline (simulation_framework/src/bf_baselines/config/detector_param_arena.yaml)
+  frame_skip: 5                       # arena yaml:66 (upstream detector_param.yaml:63, code default 5 dynamicDetector.cpp:292)
+  dynamic_velocity_threshold: 0.15    # [m/s] arena yaml:67 (upstream yaml:64; code default 0.35 dynamicDetector.cpp:301)
+  dynamic_voting_threshold: 0.8       # arena yaml:68 (upstream yaml:65)
+  maximum_skip_ratio: 0.5             # arena yaml:69 (upstream yaml:66)
+  frames_force_dynamic: 10            # arena yaml:70 (upstream yaml:67; code default 20 dynamicDetector.cpp:418)
+  frames_force_dynamic_check_range: 30  # arena yaml:71 (upstream yaml:68)
+  dynamic_consistency_threshold: 1    # arena yaml:72 (upstream yaml:69; code default 3 dynamicDetector.cpp:435)
+  time_difference: 0.0666666667       # [s] arena yaml:35 (sensor period 15 Hz). Only validates a gap: velocities divide by the real stamp difference
+  fov_htan_deg: 42.0                  # [deg] isInFov dynamicDetector.cpp:1924 (hard-coded tan(42 deg))
+  fov_vtan_deg: 28.0                  # [deg] isInFov dynamicDetector.cpp:1924 (hard-coded tan(28 deg))
+  depth_max_value: 5.0                # [m] arena yaml:15 (upstream yaml:14, code default: dynamicDetector.cpp:112): isInFov rejects points deeper than this in the earlier camera frame
+  # Member points of a detection (the SCOT detector has no DBSCAN clusters): depth pixels of the detection's 2D box whose axial depth
+  # lies in the 3D box slab [depth - thickness/2, depth + thickness/2] and whose odom z >= floor_z + ground_height
+  pixel_stride: 2                     # [px] arena yaml:17 depth_skip_pixel
+  voxel: 0.05                         # [m] voxel-average of the cloud (umap params.h:47 static_cloud_voxel_m); keeps the nearest-neighbour clouds small
+  ground_height: 0.2                  # [m] above freespace/floor_z: arena yaml:41 comment / dodt_live.launch:13 (ground_height = floor_z + 0.2)

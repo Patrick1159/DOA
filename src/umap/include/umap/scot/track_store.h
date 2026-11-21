@@ -33,6 +33,7 @@
 
 #include <umap/scot/appearance.h>
 #include <umap/scot/cv_filter.h>
+#include <umap/scot/dodt_vote.h>
 #include <umap/scot/freespace.h>
 #include <umap/scot/glrt.h>
 #include <umap/scot/kbest_assignment.h>
@@ -102,6 +103,9 @@ struct TrackStoreParams {
   double app_depth_margin = 0.3;///< [m] added around the detection depth for the crop mask
   double app_horizon = 1.0;     ///< [s] per-frame assignment records / embeddings are kept this long
   double margin_hold = 1.0;     ///< [s] appearance_margin is published this long after it was computed
+  // --- mover test selection (default: GLRT, unchanged) ---
+  int mover_test = 0;           ///< 0 glrt (GLRT + hysteresis above), 1 dodt_vote (DODT point-level voting, dodt_vote.h; GLRT and its hysteresis unused)
+  DodtVoteParams dv;            ///< parameters of mover_test = dodt_vote
   // --- free-space evidence (freespace.h; see .planning/2026-11-21-freespace-evidence/plan.md) ---
   int fs_mode = 0;              ///< 0 off (today's code path), 1 shadow (compute + log, decide with T), 2 on (decide with T')
   double fs_eps = 0.05;         ///< [-] probability that a frame's free-space label is wrong; L = ln((1-eps)/eps)
@@ -132,6 +136,9 @@ struct Detection {
   /// sample is left out of the mover test, and the detection's thickness only counts as a lower bound.
   bool truncated_range = false;
   FsDetEvidence fs;                                  ///< free-space evidence (valid = false: none)
+  /// Member points of the detection in odom (mover_test = dodt_vote only; the node fills them from the depth image,
+  /// dodt_vote.h dodtBoxPoints). Empty: the detection cannot vote.
+  std::vector<Eigen::Vector3d> pts;
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
@@ -177,6 +184,9 @@ struct Track : public TrackCore {
   double fs_lambda = 0.0, motion_comb = 0.0, glrt_speed = 0.0;
   bool glrt_valid = false, sig_used = false, sig_alt = false, censored_last = false;
   int glrt_n = 0;
+  // DODT point-level voting (mover_test = dodt_vote): history and diagnostics of the latest associated frame
+  DvHistory dv_hist;        ///< front = newest; one entry per associated frame (Track-only: episode branches do not copy it)
+  DvResult dv;              ///< latest evaluation
   // low-pass attributes
   double width = 0.0, height = 0.0, thickness = 0.0, z = 0.0;
   bool has_box = false;
@@ -288,6 +298,14 @@ class TrackStore {
     stats_ = FrameStats();
   }
 
+  /// Camera pose of the NEXT process() call (optical frame -> odom): origin and rotation. Only read with
+  /// mover_test = dodt_vote (history of camera poses for the FOV test of the point votes).
+  void setCameraPose(const Eigen::Vector3d& pos, const Eigen::Matrix3d& rot) {
+    cam_pos_ = pos;
+    cam_rot_ = rot;
+    have_cam_ = true;
+  }
+
   /// Process one sensor frame at `stamp` [s]. `fov` may be empty (then everything is inside);
   /// `pd_fn` may be empty (then P_D = p_d inside the FOV). Returns false (state untouched) if
   /// stamp is not finite or older than the last frame.
@@ -372,7 +390,7 @@ class TrackStore {
         applyHitCore(t, f, j, f.main_rows[static_cast<std::size_t>(i)].pd, &t);
         updateFootprint(t, t_prev);
         applyAttributes(t, f.det(j), false);
-        updateMoverFlag(t, t.hist, stamp);
+        updateMoverFlag(t, t.hist, stamp, &f.det(j));
       } else {
         applyMiss(t, f.main_rows[static_cast<std::size_t>(i)].pd);
       }
@@ -432,6 +450,7 @@ class TrackStore {
       t.last_app_request = stamp;
       applyAttributes(t, d, true);
       updateFootprint(t, stamp);
+      if (p_.mover_test == 1) dvAppend(t, d, stamp);  // first history entry; no vote with a single frame
       tracks_.push_back(t);
       ++stats_.n_births;
       if (d.has_box) addQuery(f, d, kReasonNewTrack);
@@ -1023,7 +1042,7 @@ class TrackStore {
       if (j >= 0) {
         updateFootprint(t, t_prev_fp);
         applyAttributes(t, f.det(j), false);
-        updateMoverFlag(t, t.hist, f.stamp);
+        updateMoverFlag(t, t.hist, f.stamp, &f.det(j));
       }
     }
   }
@@ -1191,7 +1210,7 @@ class TrackStore {
 
   // GLRT mover test with hysteresis; runs on associated frames only, so a mover stays a mover
   // while coasting.
-  void updateMoverFlag(Track& t, const History& hist, double stamp) const {
+  void updateMoverFlag(Track& t, const History& hist, double stamp, const Detection* det = nullptr) const {
     // A frame whose detection was cut by the image border (or the depth cutoff) carries no motion information (the
     // sample is censored in glrt()): the flag and its counters keep their state, as while coasting.
     if (p_.fs_mode > 0 && !hist.empty() && hist.back().t >= stamp - 1e-9) {  // debug fields of this update
@@ -1204,6 +1223,10 @@ class TrackStore {
       t.fs_n_unknown = h.fs_n_unknown;
     }
     if (!hist.empty() && hist.back().t >= stamp - 1e-9) t.censored_last = hist.back().censored;  // debug field, also with fs_mode off
+    if (p_.mover_test == 1) {  // DODT point-level voting replaces the GLRT and its hysteresis (see dodt_vote.h)
+      moverDodt(t, hist, stamp, det);
+      return;
+    }
     if (!hist.empty() && hist.back().censored && hist.back().t >= stamp - 1e-9) return;
     const GlrtResult g = glrt(hist, stamp, p_.t_glrt, p_.glrt_min_samples, p_.glrt_min_span);
     t.motion_m = g.valid ? g.stat : 0.0;
@@ -1242,6 +1265,35 @@ class TrackStore {
       t.mover = false;
       t.on_count = 0;
     }
+  }
+
+  // History entry of a track for this frame (member points + camera pose + box position).
+  void dvAppend(Track& t, const Detection& d, double stamp) const {
+    DvEntry e;
+    e.t = stamp;
+    e.cam_pos = cam_pos_;
+    e.cam_rot = cam_rot_;
+    e.pts = d.pts;
+    e.box = Eigen::Vector3d(t.kf.x(0), t.kf.x(1), d.z_height);
+    dvPush(t.dv_hist, p_.dv, std::move(e));
+  }
+
+  // mover_test = dodt_vote: the mover flag is DODT's dynamic decision of this frame (dodt_vote.h). It is
+  // re-evaluated only on frames with an associated detection (this function is called from the hit paths
+  // only), so while a track coasts the last decision persists, exactly like the GLRT flag. The GLRT is
+  // still computed for the log columns (glrt_*), but nothing reads it.
+  void moverDodt(Track& t, const History& hist, double stamp, const Detection* det) const {
+    const GlrtResult g = glrt(hist, stamp, p_.t_glrt, p_.glrt_min_samples, p_.glrt_min_span);
+    t.motion_m = g.valid ? g.stat : 0.0;
+    t.glrt_valid = g.valid;
+    t.glrt_n = g.n;
+    t.glrt_speed = g.valid ? g.v.norm() : 0.0;
+    if (det == nullptr) return;
+    dvAppend(t, *det, stamp);
+    t.dv = dodtClassify(t.dv_hist, p_.dv, Eigen::Vector2d(t.kf.x(2), t.kf.x(3)));
+    t.sig_used = t.dv.candidate;
+    t.sig_alt = false;
+    t.mover = t.dv.dynamic;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1453,6 +1505,9 @@ class TrackStore {
   FrameStats stats_;
   bool have_stamp_ = false;
   double last_stamp_ = 0.0;
+  Eigen::Vector3d cam_pos_ = Eigen::Vector3d::Zero();      // camera pose of the current frame (setCameraPose)
+  Eigen::Matrix3d cam_rot_ = Eigen::Matrix3d::Identity();
+  bool have_cam_ = false;
   int next_id_ = 0;
   int next_episode_id_ = 0;
   std::deque<FrameRecord> records_;

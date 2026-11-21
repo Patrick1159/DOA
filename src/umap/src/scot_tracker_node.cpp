@@ -11,6 +11,9 @@
 //   /scot/tracks_debug       std_msgs/Float64MultiArray  (freespace/mode != off or debug_tracks) every track per frame: mover flag, GLRT T,
 //                            free-space evidence, counters; columns in layout.dim[1].label
 //   /scot/freespace_stats    std_msgs/Float64MultiArray  (freespace/mode != off) per frame: rays, voxels, timing
+// mover_test: glrt (default) | dodt_vote. dodt_vote decides the mover flag with DODT's point-level voting (dodt_vote.h): the
+// node extracts each detection's member points from the depth image (2D box, axial-depth slab of the 3D box, ground cut)
+// and hands the camera pose of the frame to the store.
 // and subscribes
 //   depth image (+ camera_info)   -> visibility-aware P_D per track (depth_buffer_ keyed by stamp)
 //   /scot/appearance_result       umap/AppearanceResult -> delayed appearance evidence
@@ -85,6 +88,16 @@ class ScotTrackerNode {
       depth_sub_ = nh.subscribe(topic_depth_, 2, &ScotTrackerNode::depthCallback, this);
       info_sub_ = nh.subscribe(topic_camera_info_, 1, &ScotTrackerNode::cameraInfoCallback, this);
     }
+    ROS_INFO("[scot_tracker] mover_test %s%s", store_params_.mover_test == 1 ? "dodt_vote" : "glrt",
+             store_params_.mover_test == 1 ? "" : " (GLRT + hysteresis, unchanged)");
+    if (store_params_.mover_test == 1)
+      ROS_INFO("[scot_tracker] dodt_vote: frame_skip %d vel_thresh %.3f vote_thresh %.2f max_skip_ratio %.2f force %d/%d consistency %d "
+               "dt %.4f fov tan %.0f/%.0f deg depth_max %.1f | points: stride %d voxel %.3f ground_z = floor_z %.3f + %.2f",
+               store_params_.dv.frame_skip, store_params_.dv.vel_thresh, store_params_.dv.vote_thresh,
+               store_params_.dv.max_skip_ratio, store_params_.dv.force_frames, store_params_.dv.force_range,
+               store_params_.dv.consistency, store_params_.dv.dt, store_params_.dv.fov_htan_deg,
+               store_params_.dv.fov_vtan_deg, store_params_.dv.fov_depth_max, dv_pixel_stride_, dv_voxel_,
+               fs_params_.floor_z, dv_ground_height_);
     ROS_INFO("[scot_tracker] variant params: birth_suppress_gamma %.2f range_edge_censor %d (max %.3f m, margin %.4f m) debug_tracks %d",
              store_params_.birth_suppress_gamma, range_edge_censor_ ? 1 : 0, range_edge_max_, range_edge_bin_, debug_tracks_ ? 1 : 0);
     ROS_INFO("[scot_tracker] up: boxes %s -> %s, depth %s (%s), appearance %s <-> %s", topic_boxes3d_.c_str(),
@@ -164,6 +177,33 @@ class ScotTrackerNode {
       getParam(pnh, "freespace/fp_k", p.fs_fp_k);
       p.fs_voxel = fs_params_.voxel;
       p.fs_grid_xy = fs_params_.grid_xy;
+    }
+
+    // mover test selection (default glrt = unchanged behaviour) and the parameters of dodt_vote
+    {
+      std::string mt = "glrt";
+      getParam(pnh, "mover_test", mt);
+      if (mt == "glrt") p.mover_test = 0;
+      else if (mt == "dodt_vote") p.mover_test = 1;
+      else {
+        ROS_FATAL("[scot_tracker] mover_test must be glrt|dodt_vote, got '%s'", mt.c_str());
+        ros::shutdown();
+        std::exit(2);
+      }
+      getParam(pnh, "dodt_vote/frame_skip", p.dv.frame_skip);
+      getParam(pnh, "dodt_vote/dynamic_velocity_threshold", p.dv.vel_thresh);
+      getParam(pnh, "dodt_vote/dynamic_voting_threshold", p.dv.vote_thresh);
+      getParam(pnh, "dodt_vote/maximum_skip_ratio", p.dv.max_skip_ratio);
+      getParam(pnh, "dodt_vote/frames_force_dynamic", p.dv.force_frames);
+      getParam(pnh, "dodt_vote/frames_force_dynamic_check_range", p.dv.force_range);
+      getParam(pnh, "dodt_vote/dynamic_consistency_threshold", p.dv.consistency);
+      getParam(pnh, "dodt_vote/time_difference", p.dv.dt);
+      getParam(pnh, "dodt_vote/fov_htan_deg", p.dv.fov_htan_deg);
+      getParam(pnh, "dodt_vote/fov_vtan_deg", p.dv.fov_vtan_deg);
+      getParam(pnh, "dodt_vote/depth_max_value", p.dv.fov_depth_max);
+      getParam(pnh, "dodt_vote/pixel_stride", dv_pixel_stride_);
+      getParam(pnh, "dodt_vote/voxel", dv_voxel_);
+      getParam(pnh, "dodt_vote/ground_height", dv_ground_height_);
     }
 
     getParam(pnh, "noise/fx", noise_.fx);
@@ -493,6 +533,22 @@ class ScotTrackerNode {
       ms_integrate = std::chrono::duration<double, std::milli>(c2 - c1).count();
     }
 
+    // DODT point voting: member points of every detection (odom) + the camera pose of this frame. Without a depth image the
+    // detections carry no points and cannot vote.
+    if (store_params_.mover_test == 1) {
+      store_.setCameraPose(trans, rot);
+      if (dview.valid()) {
+        const double z_min = fs_params_.floor_z + dv_ground_height_;
+        for (size_t k = 0; k < dets.size(); ++k) {
+          scot::Detection& d = dets[k];
+          if (!d.has_box || !std::isfinite(d.depth)) continue;
+          d.pts = scot::dodtBoxPoints(dview, cam_, rot, trans, d.box_x, d.box_y, d.box_w, d.box_h,
+                                      std::max(0.0, d.depth - 0.5 * d.thickness), d.depth + 0.5 * d.thickness, z_min,
+                                      dv_pixel_stride_, dv_voxel_);
+        }
+      }
+    }
+
     if (!store_.process(t, dets, fov, pd_fn)) {
       ROS_DEBUG_NAMED("scot_tracker", "frame at %.3f ignored (stamp not finite or older than %.3f)", t, store_.lastStamp());
       return;
@@ -532,10 +588,11 @@ class ScotTrackerNode {
   static const char* debugColumns() {
     return "t,track_id,status,confirmed,mover,x,y,vx,vy,existence,updated,det_id,censored,glrt_valid,glrt_n,glrt_T,glrt_speed,"
            "fs_lambda,T_comb,on_count,off_count,sig_used,sig_alt,fs_label,fs_n_vox,fs_n_free,fs_n_prior,fs_n_self,"
-           "fs_n_unknown,radius,age,fs_mode,episode_id";
+           "fs_n_unknown,radius,age,fs_mode,episode_id,"
+           "mover_test,dv_evaluated,dv_gap,dv_npts,dv_neff,dv_votes,dv_vote_ratio,dv_skip_ratio,dv_vkf,dv_cand,dv_dyn,dv_forced,dv_consist";
   }
   void publishDebug(const ros::Time& stamp) {
-    static const int kCols = 33;
+    static const int kCols = 46;
     std_msgs::Float64MultiArray m;
     const scot::TrackStore::TrackVec& tv = store_.tracks();
     m.layout.dim.resize(2);
@@ -548,6 +605,7 @@ class ScotTrackerNode {
     const double t = stamp.toSec();
     for (scot::TrackStore::TrackVec::const_iterator it = tv.begin(); it != tv.end(); ++it) {
       const scot::Track& tr = *it;
+      const bool dv = store_params_.mover_test == 1 && tr.updated;
       const double row[kCols] = {t, static_cast<double>(tr.id), static_cast<double>(tr.status), tr.confirmed ? 1.0 : 0.0,
                                  tr.mover ? 1.0 : 0.0, tr.kf.x(0), tr.kf.x(1), tr.kf.x(2), tr.kf.x(3), tr.r,
                                  tr.updated ? 1.0 : 0.0, tr.updated ? static_cast<double>(tr.last_det_id) : -1.0,
@@ -558,7 +616,14 @@ class ScotTrackerNode {
                                  static_cast<double>(tr.fs_n_vox), static_cast<double>(tr.fs_n_free),
                                  static_cast<double>(tr.fs_n_prior), static_cast<double>(tr.fs_n_self),
                                  static_cast<double>(tr.fs_n_unknown), tr.radius(store_params_), t - tr.t_birth,
-                                 static_cast<double>(store_params_.fs_mode), static_cast<double>(tr.episode_id)};
+                                 static_cast<double>(store_params_.fs_mode), static_cast<double>(tr.episode_id),
+                                 // DODT voting of this frame (-1: the track had no associated detection / mover_test glrt)
+                                 static_cast<double>(store_params_.mover_test), dv ? (tr.dv.evaluated ? 1.0 : 0.0) : -1.0,
+                                 dv ? static_cast<double>(tr.dv.gap) : -1.0, dv ? static_cast<double>(tr.dv.n_pts) : -1.0,
+                                 dv ? static_cast<double>(tr.dv.n_eff) : -1.0, dv ? static_cast<double>(tr.dv.votes) : -1.0,
+                                 dv ? tr.dv.vote_ratio : -1.0, dv ? tr.dv.skip_ratio : -1.0, dv ? tr.dv.v_kf : -1.0,
+                                 dv ? (tr.dv.candidate ? 1.0 : 0.0) : -1.0, dv ? (tr.dv.dynamic ? 1.0 : 0.0) : -1.0,
+                                 dv ? (tr.dv.forced ? 1.0 : 0.0) : -1.0, dv ? static_cast<double>(tr.dv.consist) : -1.0};
       m.data.insert(m.data.end(), row, row + kCols);
     }
     dbg_pub_.publish(m);
@@ -667,6 +732,9 @@ class ScotTrackerNode {
   scot::Pinhole cam_;
   scot::FreeSpaceParams fs_params_;
   scot::FreeSpaceMap fs_map_;
+  int dv_pixel_stride_ = 2;        // [px] DODT depth_skip_pixel (detector_param_arena.yaml:17)
+  double dv_voxel_ = 0.05;         // [m] point downsampling grid = umap static_cloud_voxel_m (params.h:47)
+  double dv_ground_height_ = 0.2;  // [m] above freespace/floor_z: DODT ground_height = floor_z + 0.2 (dodt_live.launch:13)
   std::string output_frame_ = "odom";
   double tf_timeout_ = 0.2;        // [s]
   double min_obstacle_z_ = 0.1;    // [m]
