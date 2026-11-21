@@ -92,6 +92,13 @@ range_edge_censor: false  # [bool] range-edge censoring: the U-map only sees dep
                       #     the sample is left out of the mover test (flag held), the thickness only counts as a lower bound, and R
                       #     carries the inflated variance on the cut axis (depth: sigma_trunc above). max_dist and the bin are read from
                       #     /umap_node/{max_dist,min_dist,hist_size,depth_factor} (umap_core.h binWidthM; 7.0 m / 175 = 0.04 m), not set here.
+umap_continuation_censor: false  # [bool] V6: a detection whose U-map surface continues past its left / right box edge (the edge is a segmentation
+                      #     border, not an end of the object; umap_core.h uvBoxContinuation, flags in BoundingBoxes2D.cont_left / cont_right) is
+                      #     treated like an image-border truncation: R carries the inflated lateral variance (cv_filter.h:171), the sample is left
+                      #     out of the mover test (GLRT: excluded from the window, flag held; dodt_vote: no vote, flag held), the width only counts
+                      #     as a lower bound. No new threshold: the continuation test is the detector's own point-of-interest test.
+coast_mover: keep     # keep | drop. V5: with drop a track without an associated detection in the current frame is published with mover = false
+                      #     (and so not exported); the decision (GLRT hysteresis / DODT history) is kept and re-made on the next associated frame.
 debug_tracks: false   # [bool] publish /scot/tracks_debug (every track per frame) also with freespace/mode off. Logging only.
 
 # --- visibility-aware P_D (depth image of the same stamp) ---

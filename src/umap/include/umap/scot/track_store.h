@@ -106,6 +106,11 @@ struct TrackStoreParams {
   // --- mover test selection (default: GLRT, unchanged) ---
   int mover_test = 0;           ///< 0 glrt (GLRT + hysteresis above), 1 dodt_vote (DODT point-level voting, dodt_vote.h; GLRT and its hysteresis unused)
   DodtVoteParams dv;            ///< parameters of mover_test = dodt_vote
+  /// V5 (free-space follow-up, brief_v5v6.md): mover flag of a track that has no associated detection in the current frame.
+  /// 0 keep (default, today): the flag of the last associated frame is published while the track coasts.
+  /// 1 drop: the track is published with mover = false while it coasts (Track::mover_out). The decision itself (Track::mover,
+  ///   GLRT hysteresis counters / DODT history) is untouched and is re-made on the next associated frame.
+  int coast_mover = 0;
   // --- free-space evidence (freespace.h; see .planning/2026-11-21-freespace-evidence/plan.md) ---
   int fs_mode = 0;              ///< 0 off (today's code path), 1 shadow (compute + log, decide with T), 2 on (decide with T')
   double fs_eps = 0.05;         ///< [-] probability that a frame's free-space label is wrong; L = ln((1-eps)/eps)
@@ -135,6 +140,13 @@ struct Detection {
   /// default). Handled like truncated_lr on the depth axis: R carries the inflated depth variance, the
   /// sample is left out of the mover test, and the detection's thickness only counts as a lower bound.
   bool truncated_range = false;
+  /// V6 (umap_continuation_censor): the U-map surface continues past the left or right edge of the detection's U-map box
+  /// (umap_core.h uvBoxContinuation), i.e. the box edge is a segmentation border, not an end of the object. Same case as
+  /// truncated_lr: R carries the inflated lateral variance (set by the caller), the sample is left out of the mover test
+  /// (censored()), and the width only counts as a lower bound.
+  bool truncated_um = false;
+  /// Frame carries no mover evidence: cut by the image border, the depth cutoff or the U-map continuation.
+  bool censored() const { return truncated_lr || truncated_um || truncated_range; }
   FsDetEvidence fs;                                  ///< free-space evidence (valid = false: none)
   /// Member points of the detection in odom (mover_test = dodt_vote only; the node fills them from the depth image,
   /// dodt_vote.h dodtBoxPoints). Empty: the detection cannot vote.
@@ -172,7 +184,8 @@ struct Track : public TrackCore {
   Status status = TENTATIVE;
   double dt_frame = 0.0;    ///< [s] time advanced by the latest predictTo
   // mover test
-  bool mover = false;
+  bool mover = false;       ///< decision of the latest associated frame (GLRT hysteresis state / DODT dynamic)
+  bool mover_out = false;   ///< published flag = mover, except coast_mover = drop and the track has no detection this frame (syncOutputs)
   int on_count = 0, off_count = 0;
   double on_since = 0.0;    ///< [s] start of the current run of significant updates
   double motion_m = 0.0;    ///< last GLRT statistic T
@@ -183,6 +196,7 @@ struct Track : public TrackCore {
   int fs_label_last = -1, fs_n_vox = 0, fs_n_free = 0, fs_n_prior = 0, fs_n_self = 0, fs_n_unknown = 0;
   double fs_lambda = 0.0, motion_comb = 0.0, glrt_speed = 0.0;
   bool glrt_valid = false, sig_used = false, sig_alt = false, censored_last = false;
+  bool um_trunc_last = false;  ///< the latest associated detection was U-map-continuation truncated (V6; debug column um_trunc)
   int glrt_n = 0;
   // DODT point-level voting (mover_test = dodt_vote): history and diagnostics of the latest associated frame
   DvHistory dv_hist;        ///< front = newest; one entry per associated frame (Track-only: episode branches do not copy it)
@@ -436,7 +450,7 @@ class TrackStore {
       hs.t = stamp;
       hs.z = d.z;
       hs.R = d.R;
-      hs.censored = d.truncated_lr || d.truncated_range;
+      hs.censored = d.censored();
       if (p_.fs_mode > 0) {  // counts are logged; a birth frame carries no evidence (label U)
         hs.fs_label = 0;
         hs.fs_n_vox = d.fs.n_vox;
@@ -1107,7 +1121,7 @@ class TrackStore {
     hs.t = f.stamp;
     hs.z = d.z;
     hs.R = d.R;
-    hs.censored = d.truncated_lr || d.truncated_range;
+    hs.censored = d.censored();
     if (p_.fs_mode > 0 && d.fs.valid && owner != nullptr) labelFrame(hs, d.fs, *owner);
     c.hist.push_back(hs);
     trimHistory(c.hist, f.stamp, p_.t_glrt);
@@ -1196,7 +1210,7 @@ class TrackStore {
       const double a = p_.size_alpha;
       // A detection cut by the image border only shows part of the object: its width is a lower
       // bound, so it may enlarge the low-pass width but never shrink it.
-      if (!d.truncated_lr || d.width > t.width) t.width += a * (d.width - t.width);
+      if (!(d.truncated_lr || d.truncated_um) || d.width > t.width) t.width += a * (d.width - t.width);
       t.height += a * (d.height - t.height);
       if (!d.truncated_range || d.thickness > t.thickness) t.thickness += a * (d.thickness - t.thickness);
       t.z += a * (d.z_height - t.z);
@@ -1223,6 +1237,7 @@ class TrackStore {
       t.fs_n_unknown = h.fs_n_unknown;
     }
     if (!hist.empty() && hist.back().t >= stamp - 1e-9) t.censored_last = hist.back().censored;  // debug field, also with fs_mode off
+    if (det != nullptr) t.um_trunc_last = det->truncated_um;
     if (p_.mover_test == 1) {  // DODT point-level voting replaces the GLRT and its hysteresis (see dodt_vote.h)
       moverDodt(t, hist, stamp, det);
       return;
@@ -1290,6 +1305,13 @@ class TrackStore {
     t.glrt_speed = g.valid ? g.v.norm() : 0.0;
     if (det == nullptr) return;
     dvAppend(t, *det, stamp);
+    if (det->truncated_um) {  // V6: the box edge is a segmentation border, the frame casts no vote; the flag keeps its state (as a censored GLRT frame)
+      t.dv = DvResult();
+      t.dv.gap = std::min(static_cast<int>(t.dv_hist.size()) - 1, p_.dv.frame_skip);
+      t.dv.n_pts = static_cast<int>(det->pts.size());
+      t.sig_used = false;
+      return;
+    }
     t.dv = dodtClassify(t.dv_hist, p_.dv, Eigen::Vector2d(t.kf.x(2), t.kf.x(3)));
     t.sig_used = t.dv.candidate;
     t.sig_alt = false;
@@ -1438,6 +1460,7 @@ class TrackStore {
       Track& t = tracks_[i];
       if (!t.confirmed) t.status = Track::TENTATIVE;
       else t.status = t.updated ? Track::CONFIRMED : Track::COASTING;
+      t.mover_out = t.mover && (p_.coast_mover == 0 || t.updated);  // V5: a coasting track is not published as mover
       t.modes.clear();
       const Episode* E = nullptr;
       std::size_t slot = 0;

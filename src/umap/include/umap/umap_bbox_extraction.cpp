@@ -6,6 +6,11 @@
 /// @param hist_matrix
 void umapProcess::extract_bb(cv::Mat& hist_matrix){
     this->bounding_box_U = umap::extractUVBoxes(hist_matrix, params_);
+    // V6: does the U-map surface continue past the left / right edge of each box? (published with the 2D boxes; the tracker decides
+    // whether to use it, so the detections themselves are unchanged)
+    this->cont_U_.clear();
+    this->cont_U_.reserve(this->bounding_box_U.size());
+    for (const cv::Rect& bb : this->bounding_box_U) this->cont_U_.push_back(umap::uvBoxContinuation(hist_matrix, bb, params_));
 }
 
 
@@ -14,6 +19,7 @@ void umapProcess::extract_bb(cv::Mat& hist_matrix){
 /// @param stamp
 void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_val) {
     bounding_box_HW.clear(); // bounding_box_HW 仅保存当前帧的Bbox
+    std::vector<umap::UVContinuation> cont_HW;  // continuation flags of the boxes that are kept (aligned with bounding_box_HW)
 
     std::lock_guard<std::mutex> rgb_lock(rgb_mutex_);
     std::lock_guard<std::mutex> depth_lock(depth_mutex_);
@@ -58,6 +64,7 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
             cv::rectangle(visualization, pt1, pt2, color, 2); // visualization size: (480, 640)
             // 将bboxes pushback to bounding_box_HW或再创建一个成员变量存储框框 2D bounding boxes
             bounding_box_HW.push_back(cv::Rect(pt1, pt2));
+            cont_HW.push_back(cont_U_.size() == bounding_box_U.size() ? cont_U_[&bb_U - &bounding_box_U[0]] : umap::UVContinuation());
         }
     } // end for loop
 
@@ -79,6 +86,8 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
         HW_box_msg.y.push_back(bounding_box_HW[i].y);
         HW_box_msg.height.push_back(bounding_box_HW[i].height);
         HW_box_msg.width.push_back(bounding_box_HW[i].width);
+        HW_box_msg.cont_left.push_back(cont_HW[i].left ? 1 : 0);
+        HW_box_msg.cont_right.push_back(cont_HW[i].right ? 1 : 0);
         // msg.confidence.push_back(1.0);  // default 1.0
     }
 

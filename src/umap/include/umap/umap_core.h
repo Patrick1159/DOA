@@ -186,6 +186,8 @@ inline float rowDepthM(int row, const umapParams& p) { return p.min_dist + (row 
 
 /// Number of rows of the smoothing kernel (blurHistogram) = size of the depth slab [bins].
 constexpr int kBlurRows = 9;
+/// Number of columns of the smoothing kernel (blurHistogram).
+constexpr int kBlurCols = 5;
 
 /// Column depth histogram: cell (bin, column) = number of valid pixels (finite, min_dist < z < max_dist,
 /// not ground) of that column whose depth falls into that bin.
@@ -210,7 +212,7 @@ inline cv::Mat generateHistogram(const cv::Mat& depth, const cv::Mat& ground_mas
 /// Smooth the count histogram (Gaussian 5 columns x kBlurRows rows, sigma 10 = within 8% of a box filter,
 /// normalised kernel) and scale by kBlurRows: the result is ~ the number of pixels in the +-4-bin slab.
 inline void blurHistogram(cv::Mat& hist_matrix) {
-    cv::GaussianBlur(hist_matrix, hist_matrix, cv::Size(5, kBlurRows), 10, 10);
+    cv::GaussianBlur(hist_matrix, hist_matrix, cv::Size(kBlurCols, kBlurRows), 10, 10);
     hist_matrix *= static_cast<float>(kBlurRows);
 }
 
@@ -373,6 +375,46 @@ inline std::vector<cv::Rect> extractUVBoxes(const cv::Mat& hist_matrix, const um
     }
     if (p.enable_horizontal_merge) mergeNearbyUVBoxes(boxes, p);
     return boxes;
+}
+
+/// Continuation of a U-map box past its left / right edge (V6, umap_continuation_censor).
+///
+/// A box edge is either the end of an object or a segmentation border. A long wall is cut into fragments: its U-map line is
+/// diagonal, and a box ends where the line's runs in the next depth bins fall below the metric minimum length, although the wall
+/// goes on. The leading edge of such a fragment is pinned to the segmentation border, not to the wall, so its centroid slides
+/// along the wall with the camera (the same principle as the image-border truncation of SCOT-v2: a line end that is not a real
+/// end carries no longitudinal information, Mertz et al. 2013).
+///
+/// Test, with the detector's own point-of-interest test and no new threshold: a side continues if a cell just beyond that edge of
+/// the box is a point of interest (slab count >= minPoiCount of its row). "Just beyond" is the resolution of the smoothed
+/// histogram: kBlurCols/2 columns (the smoothing cannot resolve a narrower gap) and the depth bins of the box widened by
+/// kBlurRows/2 (the half height of the slab whose pixel count the point-of-interest test integrates), because the continuation of
+/// a diagonal line lies in the neighbouring depth bins. Beyond the box edge in its own rows the runs are maximal by
+/// construction, so only the neighbouring bins can show the continuation.
+/// A free-standing object has no cell above the threshold next to its box. An object whose U-map blob touches a wall
+/// (same depth, gap <= kBlurCols/2 columns) is flagged on that side; one that is a column run apart or in other depth bins is not.
+struct UVContinuation {
+    bool left = false;
+    bool right = false;
+};
+
+/// @param hist  blurred count histogram (blurHistogram)
+/// @param bb    box from extractUVBoxes. Its last column is bb.x + bb.width (extractUVBoxes builds the rect from the first and the
+///              last column of the run, so the width excludes the last column).
+inline UVContinuation uvBoxContinuation(const cv::Mat& hist, const cv::Rect& bb, const umapParams& p) {
+    UVContinuation c;
+    if (hist.empty() || hist.type() != CV_32F) return c;
+    const int r0 = std::max(0, bb.y - kBlurRows / 2), r1 = std::min(hist.rows, bb.y + bb.height + kBlurRows / 2);
+    const int first = bb.x, last = bb.x + bb.width;
+    for (int k = 1; k <= kBlurCols / 2; ++k) {
+        const int cl = first - k, cr = last + k;
+        for (int r = r0; r < r1; ++r) {
+            const float need = minPoiCount(r, p);
+            if (cl >= 0 && cl < hist.cols && hist.at<float>(r, cl) >= need) c.left = true;
+            if (cr >= 0 && cr < hist.cols && hist.at<float>(r, cr) >= need) c.right = true;
+        }
+    }
+    return c;
 }
 
 // ---------------------------------------------------------------------------

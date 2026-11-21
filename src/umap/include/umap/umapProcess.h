@@ -67,6 +67,7 @@ public:
 
     std::vector<cv::Rect> bounding_box_U; // store 2D bboxes extracted from histogram (width, depth)
     std::vector<cv::Rect> bounding_box_HW; // store 2D bboxes extracted from depth image (height, width)
+    std::vector<umap::UVContinuation> cont_U_; // U-map continuation flags, aligned with bounding_box_U (V6)
     std::vector<box3D> boxes3D; // store 3D boxes extracted from depth image (x, y, z, x_width, y_width, z_width) 
 
     int current_frame_ = 0;

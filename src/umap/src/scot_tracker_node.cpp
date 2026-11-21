@@ -67,8 +67,9 @@ void getParam(ros::NodeHandle& n, const std::string& name, T& v) {
 class ScotTrackerNode {
  public:
   ~ScotTrackerNode() {
-    ROS_INFO("[scot_tracker] frames %u (no 2D boxes %u, 2D/3D mismatch %u); detections %lu (truncated left/right %lu, top/bottom %lu, range edge %lu)",
-             frames_total_, frames_no_2d_, frames_misaligned_, dets_total_, dets_trunc_lr_, dets_trunc_tb_, dets_trunc_range_);
+    ROS_INFO("[scot_tracker] frames %u (no 2D boxes %u, 2D/3D mismatch %u); detections %lu (truncated left/right %lu, top/bottom %lu, range edge %lu, U-map continuation %lu (flagged %lu, censor %s))",
+             frames_total_, frames_no_2d_, frames_misaligned_, dets_total_, dets_trunc_lr_, dets_trunc_tb_, dets_trunc_range_,
+             dets_trunc_um_, dets_cont_flagged_, um_cont_censor_ ? "on" : "off");
   }
 
   ScotTrackerNode(ros::NodeHandle& nh, ros::NodeHandle& pnh) : tf_listener_(tf_buffer_) {
@@ -100,6 +101,8 @@ class ScotTrackerNode {
                fs_params_.floor_z, dv_ground_height_);
     ROS_INFO("[scot_tracker] variant params: birth_suppress_gamma %.2f range_edge_censor %d (max %.3f m, margin %.4f m) debug_tracks %d",
              store_params_.birth_suppress_gamma, range_edge_censor_ ? 1 : 0, range_edge_max_, range_edge_bin_, debug_tracks_ ? 1 : 0);
+    ROS_INFO("[scot_tracker] V5/V6 params: coast_mover %s umap_continuation_censor %d", store_params_.coast_mover == 1 ? "drop" : "keep",
+             um_cont_censor_ ? 1 : 0);
     ROS_INFO("[scot_tracker] up: boxes %s -> %s, depth %s (%s), appearance %s <-> %s", topic_boxes3d_.c_str(),
              topic_tracks_.c_str(), use_depth_ ? topic_depth_.c_str() : "off", topic_camera_info_.c_str(),
              topic_app_request_.c_str(), topic_app_result_.c_str());
@@ -215,6 +218,21 @@ class ScotTrackerNode {
     // Range-edge censoring: the far face of a detection at the detector's depth cutoff is treated like an
     // image-border truncation. The cutoff and the margin (one depth bin) come from the U-map's own parameters.
     getParam(pnh, "range_edge_censor", range_edge_censor_);
+    // V6: U-map continuation censoring (default off). The detector flags every box whose U-map surface continues past its left / right
+    // edge (BoundingBoxes2D.cont_left / cont_right); the tracker uses the flags only when this is on.
+    getParam(pnh, "umap_continuation_censor", um_cont_censor_);
+    // V5: mover flag of a coasting track (keep = today, drop = published as non-mover while it has no associated detection)
+    {
+      std::string cm = "keep";
+      getParam(pnh, "coast_mover", cm);
+      if (cm == "keep") store_params_.coast_mover = 0;
+      else if (cm == "drop") store_params_.coast_mover = 1;
+      else {
+        ROS_FATAL("[scot_tracker] coast_mover must be keep|drop, got '%s'", cm.c_str());
+        ros::shutdown();
+        std::exit(2);
+      }
+    }
     getParam(pnh, "debug_tracks", debug_tracks_);
     if (range_edge_censor_) {
       double max_dist = 0.0, min_dist = 0.0, depth_factor = 1.0;
@@ -451,6 +469,13 @@ class ScotTrackerNode {
           if (img_h > 0) d.truncated_tb = d.box_y <= trunc_margin_px_ || d.box_y + d.box_h >= img_h - trunc_margin_px_;
           if (d.truncated_lr) ++dets_trunc_lr_;
           if (d.truncated_tb) ++dets_trunc_tb_;
+          // V6: the U-map surface continues past the box (flags from the detector; absent in old bags = not flagged)
+          const bool cl = i < b2->cont_left.size() && b2->cont_left[i] != 0, cr = i < b2->cont_right.size() && b2->cont_right[i] != 0;
+          if (cl || cr) ++dets_cont_flagged_;
+          if (um_cont_censor_ && (cl || cr)) {
+            d.truncated_um = true;
+            ++dets_trunc_um_;
+          }
         }
       }
       ++dets_total_;
@@ -461,7 +486,7 @@ class ScotTrackerNode {
       scot::MeasurementExtent ext;
       ext.width = d.width;
       ext.thickness = d.thickness;
-      ext.truncated_lr = d.truncated_lr;
+      ext.truncated_lr = d.truncated_lr || d.truncated_um;  // same lateral inflation (cv_filter.h measurementCovariance)
       ext.truncated_range = d.truncated_range;
       d.R = scot::measurementCovariance(p_cam, rot, noise_, ext);
       dets.push_back(d);
@@ -589,10 +614,11 @@ class ScotTrackerNode {
     return "t,track_id,status,confirmed,mover,x,y,vx,vy,existence,updated,det_id,censored,glrt_valid,glrt_n,glrt_T,glrt_speed,"
            "fs_lambda,T_comb,on_count,off_count,sig_used,sig_alt,fs_label,fs_n_vox,fs_n_free,fs_n_prior,fs_n_self,"
            "fs_n_unknown,radius,age,fs_mode,episode_id,"
-           "mover_test,dv_evaluated,dv_gap,dv_npts,dv_neff,dv_votes,dv_vote_ratio,dv_skip_ratio,dv_vkf,dv_cand,dv_dyn,dv_forced,dv_consist";
+           "mover_test,dv_evaluated,dv_gap,dv_npts,dv_neff,dv_votes,dv_vote_ratio,dv_skip_ratio,dv_vkf,dv_cand,dv_dyn,dv_forced,dv_consist,"
+           "mover_int,um_trunc";  // column 'mover' = published flag (V5: 0 while coasting with coast_mover drop); mover_int = the decision itself; um_trunc = the detection of this frame is U-map-continuation truncated (V6)
   }
   void publishDebug(const ros::Time& stamp) {
-    static const int kCols = 46;
+    static const int kCols = 48;
     std_msgs::Float64MultiArray m;
     const scot::TrackStore::TrackVec& tv = store_.tracks();
     m.layout.dim.resize(2);
@@ -607,7 +633,7 @@ class ScotTrackerNode {
       const scot::Track& tr = *it;
       const bool dv = store_params_.mover_test == 1 && tr.updated;
       const double row[kCols] = {t, static_cast<double>(tr.id), static_cast<double>(tr.status), tr.confirmed ? 1.0 : 0.0,
-                                 tr.mover ? 1.0 : 0.0, tr.kf.x(0), tr.kf.x(1), tr.kf.x(2), tr.kf.x(3), tr.r,
+                                 tr.mover_out ? 1.0 : 0.0, tr.kf.x(0), tr.kf.x(1), tr.kf.x(2), tr.kf.x(3), tr.r,
                                  tr.updated ? 1.0 : 0.0, tr.updated ? static_cast<double>(tr.last_det_id) : -1.0,
                                  (tr.updated && tr.censored_last) ? 1.0 : 0.0, tr.glrt_valid ? 1.0 : 0.0,
                                  static_cast<double>(tr.glrt_n), tr.motion_m, tr.glrt_speed, tr.fs_lambda, tr.motion_comb,
@@ -623,7 +649,8 @@ class ScotTrackerNode {
                                  dv ? static_cast<double>(tr.dv.n_eff) : -1.0, dv ? static_cast<double>(tr.dv.votes) : -1.0,
                                  dv ? tr.dv.vote_ratio : -1.0, dv ? tr.dv.skip_ratio : -1.0, dv ? tr.dv.v_kf : -1.0,
                                  dv ? (tr.dv.candidate ? 1.0 : 0.0) : -1.0, dv ? (tr.dv.dynamic ? 1.0 : 0.0) : -1.0,
-                                 dv ? (tr.dv.forced ? 1.0 : 0.0) : -1.0, dv ? static_cast<double>(tr.dv.consist) : -1.0};
+                                 dv ? (tr.dv.forced ? 1.0 : 0.0) : -1.0, dv ? static_cast<double>(tr.dv.consist) : -1.0,
+                                 tr.mover ? 1.0 : 0.0, (tr.updated && tr.um_trunc_last) ? 1.0 : 0.0};
       m.data.insert(m.data.end(), row, row + kCols);
     }
     dbg_pub_.publish(m);
@@ -667,7 +694,7 @@ class ScotTrackerNode {
       // Tentative tracks are exported too (STATUS_TENTATIVE, existence r < r_confirm possible): the
       // consumer weighs every track by its existence probability (T-MPC: eps_h = eps / (M_kept p_h)),
       // so there is no confirmation gate in the interface. Only the mover gate below stays.
-      if (!tr.mover && !publish_static_) continue;
+      if (!tr.mover_out && !publish_static_) continue;  // export follows the published flag (V5: not set while coasting with coast_mover: drop)
 
       umap::ScotTrack st;
       st.id = tr.id;
@@ -676,7 +703,7 @@ class ScotTrackerNode {
         case scot::Track::COASTING: st.status = umap::ScotTrack::STATUS_COASTING; break;
         default: st.status = umap::ScotTrack::STATUS_CONFIRMED; break;
       }
-      st.mover = tr.mover;
+      st.mover = tr.mover_out;
       st.existence = static_cast<float>(tr.r);
       st.radius = static_cast<float>(tr.radius(store_params_));
       st.z = static_cast<float>(tr.z);
@@ -713,7 +740,7 @@ class ScotTrackerNode {
       td.box_dimensions.z = tr.thickness;
       td.last_update_time = tr.last_update;
       td.age = stamp.toSec() - tr.last_update;
-      td.confidence = tr.mover ? 1.0f : 0.0f;
+      td.confidence = tr.mover_out ? 1.0f : 0.0f;
       td.sigma2_xx = static_cast<float>(tr.kf.P(0, 0));
       td.sigma2_yy = static_cast<float>(tr.kf.P(1, 1));
       td.sigma2_vxvx = static_cast<float>(tr.kf.P(2, 2));
@@ -769,7 +796,8 @@ class ScotTrackerNode {
   std::string depth_frame_id_;
   unsigned int depth_missing_ = 0;
   unsigned int frames_total_ = 0, frames_no_2d_ = 0, frames_misaligned_ = 0;
-  unsigned long dets_total_ = 0, dets_trunc_lr_ = 0, dets_trunc_tb_ = 0, dets_trunc_range_ = 0;
+  unsigned long dets_total_ = 0, dets_trunc_lr_ = 0, dets_trunc_tb_ = 0, dets_trunc_range_ = 0, dets_trunc_um_ = 0, dets_cont_flagged_ = 0;
+  bool um_cont_censor_ = false;     // V6: use the detector's U-map continuation flags (default off)
   bool range_edge_censor_ = false;  // censor detections whose far face reaches the depth cutoff (default off)
   bool debug_tracks_ = false;       // publish /scot/tracks_debug also with freespace/mode off (logging only)
   double range_edge_max_ = 0.0, range_edge_bin_ = 0.0;  // [m] U-map max_dist and one depth bin
