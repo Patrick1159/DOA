@@ -136,6 +136,7 @@ struct MeasurementExtent {
   double width = 0.0;      ///< [m] detection width, lateral axis (perpendicular to the view ray)
   double thickness = 0.0;  ///< [m] detection thickness, along the view ray
   bool truncated_lr = false;  ///< the 2D box touches the left/right image border
+  bool truncated_range = false;  ///< the far extent of the box reaches the depth cutoff (rangeEdgeTruncated)
 };
 
 /// 2x2 position covariance [m^2] in odom x,y for a centroid p_cam [m] in the camera optical
@@ -152,6 +153,9 @@ struct MeasurementExtent {
 /// to this measurement, and the mover test (glrt.h) re-uses the same R sample by sample.
 /// A detection cut by the left / right image border (ext.truncated_lr) has no identifiable
 /// lateral centroid: c_lat = (z sigma_px/fx)^2 + max(sigma_trunc, sigma_body)^2 instead.
+/// A detection cut by the depth cutoff (ext.truncated_range, range-edge censoring) is the same case on
+/// the other axis: its depth centroid is not identifiable, c_depth = (depth_quad z^2)^2 +
+/// max(sigma_trunc, sigma_body)^2 instead (same sigma_trunc; no new constant).
 /// Returns the x,y block of R C R^T.
 inline Eigen::Matrix2d measurementCovariance(const Eigen::Vector3d& p_cam,
                                              const Eigen::Matrix3d& R_odom_cam,
@@ -165,10 +169,24 @@ inline Eigen::Matrix2d measurementCovariance(const Eigen::Vector3d& p_cam,
   const double t = std::isfinite(ext.thickness) ? std::max(0.0, ext.thickness) : 0.0;
   const double st = std::max(p.sigma_trunc, p.sigma_body);
   const double c_lat = ext.truncated_lr ? sl * sl + st * st : sl * sl + b2 + w * w / 12.0;
-  const double c_depth = sd * sd + b2 + t * t / 12.0;
+  const double c_depth = ext.truncated_range ? sd * sd + st * st : sd * sd + b2 + t * t / 12.0;
   const Eigen::Matrix3d C = Eigen::Vector3d(c_lat, sl * sl + b2, c_depth).asDiagonal();
   const Eigen::Matrix3d Co = R_odom_cam * C * R_odom_cam.transpose();
   return Co.topLeftCorner<2, 2>();
+}
+
+/// Range-edge truncation: the U-map detector only sees depths below max_dist, so an object whose far
+/// face reaches max_dist - bin (one depth bin of the U-map) is cut by the depth cutoff exactly as an
+/// object at the image border is cut by the image. The detection message carries the centroid p_cam
+/// (optical frame) and the thickness along the view ray (box_geometry.h: p_cam = scale * front point,
+/// thickness_view = thickness_z * |front| / z_front), so the axial far face is
+///   z_far = z_c + 0.5 * thickness_view * z_c / |p_cam|.
+/// max_dist and bin are in metres (the caller converts from the U-map's depth units).
+inline bool rangeEdgeTruncated(const Eigen::Vector3d& p_cam, double thickness_view, double max_dist, double bin) {
+  const double zc = p_cam.z(), n = p_cam.norm();
+  if (!(zc > 0.0) || !(n > 0.0) || !std::isfinite(thickness_view) || !(bin > 0.0)) return false;
+  const double z_far = zc + 0.5 * std::max(0.0, thickness_view) * zc / n;
+  return z_far >= max_dist - bin;
 }
 
 /// Extent-free form (width = thickness = 0, not truncated): isotropic body term sigma_body.

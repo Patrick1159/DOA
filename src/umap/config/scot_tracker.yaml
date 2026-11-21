@@ -86,6 +86,13 @@ trunc_margin_px: 3    # [px] a 2D box within this distance of the image border c
                       #     detection updates the position with the inflated lateral R, is left out of the mover
                       #     test (the mover flag keeps its state on such frames) and cannot shrink the low-pass
                       #     width. Top/bottom contact is only counted (node log at shutdown).
+range_edge_censor: false  # [bool] range-edge censoring: the U-map only sees depths below max_dist, so a detection whose FAR face
+                      #     (axial centroid + half the axial thickness) reaches max_dist - one U-map depth bin is cut by the depth
+                      #     cutoff like an object at the image border is cut by the image. Same code path as the image-border case:
+                      #     the sample is left out of the mover test (flag held), the thickness only counts as a lower bound, and R
+                      #     carries the inflated variance on the cut axis (depth: sigma_trunc above). max_dist and the bin are read from
+                      #     /umap_node/{max_dist,min_dist,hist_size,depth_factor} (umap_core.h binWidthM; 7.0 m / 175 = 0.04 m), not set here.
+debug_tracks: false   # [bool] publish /scot/tracks_debug (every track per frame) also with freespace/mode off. Logging only.
 
 # --- visibility-aware P_D (depth image of the same stamp) ---
 use_depth: true       # false: P_D = p_d inside the FOV (D1 behaviour, occlusion costs existence)

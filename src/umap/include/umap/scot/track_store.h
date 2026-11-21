@@ -127,6 +127,10 @@ struct Detection {
   /// update but left out of the mover test, and its width only counts as a lower bound.
   bool truncated_lr = false;
   bool truncated_tb = false;                         ///< top / bottom border: reported only
+  /// The far extent reaches the detector's depth cutoff (range-edge censoring, set by the caller; off by
+  /// default). Handled like truncated_lr on the depth axis: R carries the inflated depth variance, the
+  /// sample is left out of the mover test, and the detection's thickness only counts as a lower bound.
+  bool truncated_range = false;
   FsDetEvidence fs;                                  ///< free-space evidence (valid = false: none)
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
@@ -414,7 +418,7 @@ class TrackStore {
       hs.t = stamp;
       hs.z = d.z;
       hs.R = d.R;
-      hs.censored = d.truncated_lr;
+      hs.censored = d.truncated_lr || d.truncated_range;
       if (p_.fs_mode > 0) {  // counts are logged; a birth frame carries no evidence (label U)
         hs.fs_label = 0;
         hs.fs_n_vox = d.fs.n_vox;
@@ -1084,7 +1088,7 @@ class TrackStore {
     hs.t = f.stamp;
     hs.z = d.z;
     hs.R = d.R;
-    hs.censored = d.truncated_lr;
+    hs.censored = d.truncated_lr || d.truncated_range;
     if (p_.fs_mode > 0 && d.fs.valid && owner != nullptr) labelFrame(hs, d.fs, *owner);
     c.hist.push_back(hs);
     trimHistory(c.hist, f.stamp, p_.t_glrt);
@@ -1175,7 +1179,7 @@ class TrackStore {
       // bound, so it may enlarge the low-pass width but never shrink it.
       if (!d.truncated_lr || d.width > t.width) t.width += a * (d.width - t.width);
       t.height += a * (d.height - t.height);
-      t.thickness += a * (d.thickness - t.thickness);
+      if (!d.truncated_range || d.thickness > t.thickness) t.thickness += a * (d.thickness - t.thickness);
       t.z += a * (d.z_height - t.z);
     }
     t.has_box = d.has_box;
@@ -1188,7 +1192,7 @@ class TrackStore {
   // GLRT mover test with hysteresis; runs on associated frames only, so a mover stays a mover
   // while coasting.
   void updateMoverFlag(Track& t, const History& hist, double stamp) const {
-    // A frame whose detection was cut by the image border carries no motion information (the
+    // A frame whose detection was cut by the image border (or the depth cutoff) carries no motion information (the
     // sample is censored in glrt()): the flag and its counters keep their state, as while coasting.
     if (p_.fs_mode > 0 && !hist.empty() && hist.back().t >= stamp - 1e-9) {  // debug fields of this update
       const HistSample& h = hist.back();
@@ -1198,12 +1202,15 @@ class TrackStore {
       t.fs_n_prior = h.fs_n_prior;
       t.fs_n_self = h.fs_n_self;
       t.fs_n_unknown = h.fs_n_unknown;
-      t.censored_last = h.censored;
     }
+    if (!hist.empty() && hist.back().t >= stamp - 1e-9) t.censored_last = hist.back().censored;  // debug field, also with fs_mode off
     if (!hist.empty() && hist.back().censored && hist.back().t >= stamp - 1e-9) return;
     const GlrtResult g = glrt(hist, stamp, p_.t_glrt, p_.glrt_min_samples, p_.glrt_min_span);
     t.motion_m = g.valid ? g.stat : 0.0;
     bool significant = g.valid && (g.stat > p_.motion_chi2) && (g.v.norm() > p_.v_floor);
+    t.glrt_valid = g.valid;  // debug fields (/scot/tracks_debug), set in every mode; no decision reads them
+    t.glrt_n = g.n;
+    t.glrt_speed = g.valid ? g.v.norm() : 0.0;
     if (p_.fs_mode > 0) {
       // Free-space evidence as a likelihood term: T' = T + 2 * sum of the sample LLRs over exactly
       // the samples glrt() used. Mode 2 decides with T'; mode 1 only records it.
@@ -1214,9 +1221,6 @@ class TrackStore {
       }
       const double Tc = g.stat + 2.0 * lam;
       const bool sig_c = g.valid && (Tc > p_.motion_chi2) && (g.v.norm() > p_.v_floor);
-      t.glrt_valid = g.valid;
-      t.glrt_n = g.n;
-      t.glrt_speed = g.valid ? g.v.norm() : 0.0;
       t.fs_lambda = lam;
       t.motion_comb = g.valid ? Tc : 0.0;
       t.sig_used = (p_.fs_mode == 2) ? sig_c : significant;

@@ -8,7 +8,7 @@
 //   /scot/tracker_details    umap/TrackerDetailArray legacy view of the same tracks (best mode)
 //   /scot/tracker_ms         std_msgs/Float32        processing time of the frame [ms]
 //   /scot/appearance_request umap/AppearanceRequest  crop requests (new tracks, ambiguity, refresh)
-//   /scot/tracks_debug       std_msgs/Float64MultiArray  (freespace/mode != off) every track per frame: mover flag, GLRT T,
+//   /scot/tracks_debug       std_msgs/Float64MultiArray  (freespace/mode != off or debug_tracks) every track per frame: mover flag, GLRT T,
 //                            free-space evidence, counters; columns in layout.dim[1].label
 //   /scot/freespace_stats    std_msgs/Float64MultiArray  (freespace/mode != off) per frame: rays, voxels, timing
 // and subscribes
@@ -64,8 +64,8 @@ void getParam(ros::NodeHandle& n, const std::string& name, T& v) {
 class ScotTrackerNode {
  public:
   ~ScotTrackerNode() {
-    ROS_INFO("[scot_tracker] frames %u (no 2D boxes %u, 2D/3D mismatch %u); detections %lu (truncated left/right %lu, top/bottom %lu)",
-             frames_total_, frames_no_2d_, frames_misaligned_, dets_total_, dets_trunc_lr_, dets_trunc_tb_);
+    ROS_INFO("[scot_tracker] frames %u (no 2D boxes %u, 2D/3D mismatch %u); detections %lu (truncated left/right %lu, top/bottom %lu, range edge %lu)",
+             frames_total_, frames_no_2d_, frames_misaligned_, dets_total_, dets_trunc_lr_, dets_trunc_tb_, dets_trunc_range_);
   }
 
   ScotTrackerNode(ros::NodeHandle& nh, ros::NodeHandle& pnh) : tf_listener_(tf_buffer_) {
@@ -75,10 +75,8 @@ class ScotTrackerNode {
     tracks_pub_ = nh.advertise<umap::ScotTrackArray>(topic_tracks_, 10);
     details_pub_ = nh.advertise<umap::TrackerDetailArray>(topic_details_, 10);
     ms_pub_ = nh.advertise<std_msgs::Float32>(topic_ms_, 10);
-    if (store_params_.fs_mode > 0) {
-      dbg_pub_ = nh.advertise<std_msgs::Float64MultiArray>("/scot/tracks_debug", 10);
-      fs_stats_pub_ = nh.advertise<std_msgs::Float64MultiArray>("/scot/freespace_stats", 10);
-    }
+    if (store_params_.fs_mode > 0 || debug_tracks_) dbg_pub_ = nh.advertise<std_msgs::Float64MultiArray>("/scot/tracks_debug", 10);
+    if (store_params_.fs_mode > 0) fs_stats_pub_ = nh.advertise<std_msgs::Float64MultiArray>("/scot/freespace_stats", 10);
     app_req_pub_ = nh.advertise<umap::AppearanceRequest>(topic_app_request_, 10);
     boxes2d_sub_ = nh.subscribe(topic_boxes2d_, queue_size_, &ScotTrackerNode::boxes2DCallback, this);
     boxes3d_sub_ = nh.subscribe(topic_boxes3d_, queue_size_, &ScotTrackerNode::boxes3DCallback, this);
@@ -87,6 +85,8 @@ class ScotTrackerNode {
       depth_sub_ = nh.subscribe(topic_depth_, 2, &ScotTrackerNode::depthCallback, this);
       info_sub_ = nh.subscribe(topic_camera_info_, 1, &ScotTrackerNode::cameraInfoCallback, this);
     }
+    ROS_INFO("[scot_tracker] variant params: birth_suppress_gamma %.2f range_edge_censor %d (max %.3f m, margin %.4f m) debug_tracks %d",
+             store_params_.birth_suppress_gamma, range_edge_censor_ ? 1 : 0, range_edge_max_, range_edge_bin_, debug_tracks_ ? 1 : 0);
     ROS_INFO("[scot_tracker] up: boxes %s -> %s, depth %s (%s), appearance %s <-> %s", topic_boxes3d_.c_str(),
              topic_tracks_.c_str(), use_depth_ ? topic_depth_.c_str() : "off", topic_camera_info_.c_str(),
              topic_app_request_.c_str(), topic_app_result_.c_str());
@@ -172,6 +172,24 @@ class ScotTrackerNode {
     getParam(pnh, "noise/sigma_body", noise_.sigma_body);
     getParam(pnh, "noise/sigma_trunc", noise_.sigma_trunc);
     getParam(pnh, "trunc_margin_px", trunc_margin_px_);
+    // Range-edge censoring: the far face of a detection at the detector's depth cutoff is treated like an
+    // image-border truncation. The cutoff and the margin (one depth bin) come from the U-map's own parameters.
+    getParam(pnh, "range_edge_censor", range_edge_censor_);
+    getParam(pnh, "debug_tracks", debug_tracks_);
+    if (range_edge_censor_) {
+      double max_dist = 0.0, min_dist = 0.0, depth_factor = 1.0;
+      int hist_size = 0;
+      const bool ok = ros::param::get("/umap_node/max_dist", max_dist) && ros::param::get("/umap_node/hist_size", hist_size);
+      ros::param::get("/umap_node/min_dist", min_dist);
+      ros::param::get("/umap_node/depth_factor", depth_factor);
+      if (!ok || hist_size <= 0 || !(depth_factor > 0.0) || !(max_dist > min_dist)) {
+        ROS_FATAL("[scot_tracker] range_edge_censor needs /umap_node/{max_dist,hist_size} (min_dist, depth_factor optional)");
+        ros::shutdown();
+        std::exit(2);
+      }
+      range_edge_max_ = max_dist / depth_factor;                                  // [m]
+      range_edge_bin_ = (max_dist - min_dist) / hist_size / depth_factor;         // [m] one U-map depth bin (umap_core.h binWidthM)
+    }
 
     // visibility-aware P_D
     getParam(pnh, "use_depth", use_depth_);
@@ -396,10 +414,15 @@ class ScotTrackerNode {
         }
       }
       ++dets_total_;
+      if (range_edge_censor_) {
+        d.truncated_range = scot::rangeEdgeTruncated(p_cam, d.thickness, range_edge_max_, range_edge_bin_);
+        if (d.truncated_range) ++dets_trunc_range_;
+      }
       scot::MeasurementExtent ext;
       ext.width = d.width;
       ext.thickness = d.thickness;
       ext.truncated_lr = d.truncated_lr;
+      ext.truncated_range = d.truncated_range;
       d.R = scot::measurementCovariance(p_cam, rot, noise_, ext);
       dets.push_back(d);
     }
@@ -479,8 +502,8 @@ class ScotTrackerNode {
 
     publishAppearanceRequest(msg->header);
     publishTracks(stamp);
+    if (store_params_.fs_mode > 0 || debug_tracks_) publishDebug(stamp);
     if (store_params_.fs_mode > 0) {
-      publishDebug(stamp);
       std_msgs::Float64MultiArray st;
       const scot::FsStats& fst = fs_map_.stats();
       st.data.push_back(t);
@@ -678,7 +701,10 @@ class ScotTrackerNode {
   std::string depth_frame_id_;
   unsigned int depth_missing_ = 0;
   unsigned int frames_total_ = 0, frames_no_2d_ = 0, frames_misaligned_ = 0;
-  unsigned long dets_total_ = 0, dets_trunc_lr_ = 0, dets_trunc_tb_ = 0;
+  unsigned long dets_total_ = 0, dets_trunc_lr_ = 0, dets_trunc_tb_ = 0, dets_trunc_range_ = 0;
+  bool range_edge_censor_ = false;  // censor detections whose far face reaches the depth cutoff (default off)
+  bool debug_tracks_ = false;       // publish /scot/tracks_debug also with freespace/mode off (logging only)
+  double range_edge_max_ = 0.0, range_edge_bin_ = 0.0;  // [m] U-map max_dist and one depth bin
   std::map<ros::Time, umap::BoundingBoxes2D> cache2d_;
   std::map<ros::Time, cv::Mat> depth_buffer_;
 

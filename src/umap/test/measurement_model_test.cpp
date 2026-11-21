@@ -9,6 +9,8 @@
 //   5  truncated pedestrian at the FOV border: position kept, no spurious velocity, mover flag held
 //      (deployed sigma_a 0.15, 3 s of untruncated detections first so the velocity is determined)
 //   6  low-pass width: a truncated detection cannot shrink it
+//   7  range-edge censoring (depth cutoff = max_dist, margin one U-map depth bin): geometry, R on the depth axis,
+//      a fragment pinned at the edge is censored (never a mover), one bin inside is not (control)
 // Exit code != 0 if any test fails.
 #include <umap/scot/track_store.h>
 
@@ -339,6 +341,106 @@ static void testWidthLowerBound() {
   report("6 truncated detections do not shrink the low-pass width (untruncated ones still do)", std::fabs(w1 - w0) < 1e-9 && w2 < w0 - 0.3, buf);
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// 7. Range-edge censoring. U-map: max_dist 7.0 m, hist_size 175 -> bin 0.04 m (umap_core.h binWidthM).
+static const double kMaxDist = 7.0, kBin = 7.0 / 175.0;
+
+// Detection of a camera-pinned wall fragment: front face at axial depth d_near, thickness t (the 0.4 m prior
+// floor), centre half a thickness behind (box_geometry.h), straight ahead. Camera looks along +y.
+static Detection makeRangeDetection(int id, const Cam& cam, double d_near, double t, bool apply_flag, const DepthNoiseParams& noise) {
+  const Matrix3d Rc = opticalRotation(cam.yaw);
+  const Vector3d p_cam(0.0, 0.0, d_near + 0.5 * t);
+  const Vector3d p_odom = Rc * p_cam + cam.pos;
+  Detection d;
+  d.id = id;
+  d.z = p_odom.head<2>();
+  d.width = 0.5;
+  d.height = 1.7;
+  d.thickness = t;
+  d.z_height = p_odom.z();
+  d.depth = p_cam.z();
+  d.truncated_range = apply_flag && rangeEdgeTruncated(p_cam, t, kMaxDist, kBin);
+  MeasurementExtent ext;
+  ext.width = d.width;
+  ext.thickness = t;
+  ext.truncated_range = d.truncated_range;
+  d.R = measurementCovariance(p_cam, Rc, noise, ext);
+  return d;
+}
+
+static void testRangeEdge() {
+  char buf[256];
+  const double t = 0.4;
+  // 7a geometry: far face = d_near + t (axial). Pinned at max_dist - bin -> censored; one bin further inside -> not.
+  // The message values are built as box_geometry.h does: front point scaled along the view ray, thickness along the ray.
+  struct Msg { Vector3d p; double tv; };
+  auto box = [&](double bearing, double d_near) {
+    const double fn = d_near / std::cos(bearing), tv = t * fn / d_near, scale = (fn + 0.5 * tv) / fn;
+    Msg m;
+    m.p = Vector3d(d_near * std::tan(bearing) * scale, 0.0, d_near * scale);
+    m.tv = tv;
+    return m;
+  };
+  const double d_edge = kMaxDist - kBin - t, d_in = kMaxDist - 2 * kBin - t;
+  bool e[4];
+  int i = 0;
+  for (double bearing : {0.0, 30.0 * M_PI / 180.0})
+    for (double d_near : {d_edge, d_in}) {
+      const Msg m = box(bearing, d_near);
+      e[i++] = rangeEdgeTruncated(m.p, m.tv, kMaxDist, kBin);
+    }
+  std::snprintf(buf, sizeof buf, "on axis: edge %d, 1 bin inside %d; 30 deg bearing: edge %d, 1 bin inside %d", e[0], e[1], e[2], e[3]);
+  report("7a far face at max_dist - 1 bin is range-edge truncated, 1 bin further inside is not (on axis and off axis)", e[0] && !e[1] && e[2] && !e[3], buf);
+
+  // 7b R: depth variance of a truncated detection = sd^2 + sigma_trunc^2, lateral unchanged, rotation as for the lateral case
+  DepthNoiseParams p;
+  const Matrix3d Rc = opticalRotation(0.0);
+  const Vector3d pc(0.0, 0.0, 6.8);
+  MeasurementExtent ex;
+  ex.width = 0.5;
+  ex.thickness = 0.4;
+  MeasurementExtent er = ex;
+  er.truncated_range = true;
+  const Matrix2d C = measurementCovariance(pc, Rc, p, ex), Cr = measurementCovariance(pc, Rc, p, er);
+  const double sd = p.depth_quad * 6.8 * 6.8;
+  const double dep_r = sd * sd + p.sigma_trunc * p.sigma_trunc;
+  std::snprintf(buf, sizeof buf, "depth var %.5f (expect %.5f; untruncated %.5f), lateral var %.5f (unchanged %.5f)", Cr(0, 0), dep_r, C(0, 0), Cr(1, 1), C(1, 1));
+  report("7b range-edge truncated detection: depth sigma = sigma_trunc, lateral term unchanged", std::fabs(Cr(0, 0) - dep_r) < 1e-12 && std::fabs(Cr(1, 1) - C(1, 1)) < 1e-15, buf);
+
+  // 7c tracker: camera drives +y at 0.6 m/s, a static wall fragment is pinned to the range edge (its measured
+  // position moves with the camera). Pinned (far face on max_dist): censored, never a mover. One bin
+  // inside the margin (far face max_dist - 2 bins): not censored, the same apparent motion makes it a mover (control: the flag is what removes it).
+  const double dt = 1.0 / 15.0;
+  const int N = 100;
+  int mov_edge = 0, mov_in = 0, mov_off = 0;
+  double vmax_edge = 0.0;
+  for (int s = 0; s < N; ++s) {
+    std::mt19937 rng(9000 + s);
+    std::normal_distribution<double> n01(0.0, 1.0);
+    for (int variant = 0; variant < 3; ++variant) {
+      TrackStore st;
+      bool was_mover = false;
+      for (int k = 0; k * dt <= 3.0; ++k) {
+        const double tt = k * dt;
+        const Cam cam{Vector3d(0.0, 0.6 * tt, 0.46), M_PI / 2};
+        const double d_near = (variant == 1) ? kMaxDist - 2 * kBin - t : kMaxDist - t;  // far face 2 bins inside the cutoff (1 bin inside the margin) / on the cutoff
+        Detection d = makeRangeDetection(0, cam, d_near + 0.01 * n01(rng), t, variant != 2, p);  // variant 2: edge, flag off
+        TrackStore::DetVec dv;
+        dv.push_back(d);
+        st.process(10.0 + tt, dv, FovPredicate());
+        if (!st.tracks().empty()) {
+          if (st.tracks()[0].mover) was_mover = true;
+          if (variant == 0) vmax_edge = std::max(vmax_edge, st.tracks()[0].kf.x.tail<2>().norm());
+        }
+      }
+      (variant == 0 ? mov_edge : variant == 1 ? mov_in : mov_off) += was_mover ? 1 : 0;
+    }
+  }
+  std::snprintf(buf, sizeof buf, "movers of %d runs: pinned at the edge, censored %d (max |v| %.2f m/s); 1 bin inside %d; at the edge with the switch off %d", N, mov_edge, vmax_edge, mov_in, mov_off);
+  report("7c camera-pinned fragment at the range edge is censored (never a mover); 1 bin inside and switch-off are not (they become movers)", mov_edge == 0 && mov_in > N / 2 && mov_off > N / 2, buf);
+}
+
 int main() {
   testCovariance();
   testGlrtCensoring();
@@ -346,6 +448,7 @@ int main() {
   testPedestrianLatency();
   testTruncatedPedestrian();
   testWidthLowerBound();
+  testRangeEdge();
   std::printf(g_fail == 0 ? "ALL PASS\n" : "%d TEST(S) FAILED\n", g_fail);
   return g_fail == 0 ? 0 : 1;
 }
