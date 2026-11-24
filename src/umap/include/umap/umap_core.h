@@ -62,6 +62,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #include <umap/box_geometry.h>
@@ -124,6 +125,56 @@ inline cv::Mat groundMask(const cv::Mat& depth, float fx, float fy, float px, fl
 }
 
 // ---------------------------------------------------------------------------
+// Static-channel point cloud (voxel-downsampled depth points, camera frame)
+// ---------------------------------------------------------------------------
+//
+// The planner's static channel (costmap -> half-spaces) is built from PERCEPTION only. The ground mask above already
+// splits the depth pixels into ground / non-ground, so the same split gives the two inputs of a costmap obstacle layer:
+//   non-ground points : marking + clearing (obstacles)
+//   ground points     : clearing only (free floor seen by the camera; without them a cell marked by a point that has
+//                       since moved away would only be cleared if a non-ground point happens to lie behind it)
+// Points are the pinhole back-projection of valid pixels with min_z <= z <= max_z (axial depth), averaged per voxel
+// (cubic voxels of side `voxel`, camera frame) so the cloud size is bounded by the surface area, not the pixel count.
+
+/// Back-project the pixels with `ground_mask(v,u) != 0` equal to `want_ground` (an empty mask means "no ground":
+/// every valid pixel is non-ground, no ground pixel exists) and average them per voxel.
+/// @param stride  use every `stride`-th pixel in both directions
+inline std::vector<cv::Point3f> depthVoxelPoints(const cv::Mat& depth, const cv::Mat& ground_mask, bool want_ground,
+                                                 float fx, float fy, float px, float py, float min_z, float max_z,
+                                                 float voxel, int stride = 1) {
+    struct Acc { double x = 0, y = 0, z = 0; int n = 0; };
+    std::unordered_map<long long, Acc> cells;
+    std::vector<cv::Point3f> out;
+    if (depth.empty() || voxel <= 0.f) return out;
+    const bool use_mask = !ground_mask.empty();
+    if (!use_mask && want_ground) return out;
+    stride = std::max(1, stride);
+    cells.reserve(4096);
+    const float inv = 1.f / voxel;
+    for (int v = 0; v < depth.rows; v += stride) {
+        const float* d = depth.ptr<float>(v);
+        const uchar* m = use_mask ? ground_mask.ptr<uchar>(v) : nullptr;
+        for (int u = 0; u < depth.cols; u += stride) {
+            const float z = d[u];
+            if (!std::isfinite(z) || z < min_z || z > max_z || z <= 0.f) continue;
+            if (use_mask && ((m[u] != 0) != want_ground)) continue;
+            const float x = (u - px) * z / fx, y = (v - py) * z / fy;
+            const long long key = (static_cast<long long>(std::floor(x * inv) + 4096) << 40) ^
+                                  (static_cast<long long>(std::floor(y * inv) + 4096) << 20) ^
+                                  static_cast<long long>(std::floor(z * inv) + 4096);
+            Acc& a = cells[key];
+            a.x += x; a.y += y; a.z += z; ++a.n;
+        }
+    }
+    out.reserve(cells.size());
+    for (const auto& kv : cells) {
+        const Acc& a = kv.second;
+        out.emplace_back(static_cast<float>(a.x / a.n), static_cast<float>(a.y / a.n), static_cast<float>(a.z / a.n));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Histogram (U-map)
 // ---------------------------------------------------------------------------
 
@@ -135,6 +186,8 @@ inline float rowDepthM(int row, const umapParams& p) { return p.min_dist + (row 
 
 /// Number of rows of the smoothing kernel (blurHistogram) = size of the depth slab [bins].
 constexpr int kBlurRows = 9;
+/// Number of columns of the smoothing kernel (blurHistogram).
+constexpr int kBlurCols = 5;
 
 /// Column depth histogram: cell (bin, column) = number of valid pixels (finite, min_dist < z < max_dist,
 /// not ground) of that column whose depth falls into that bin.
@@ -159,7 +212,7 @@ inline cv::Mat generateHistogram(const cv::Mat& depth, const cv::Mat& ground_mas
 /// Smooth the count histogram (Gaussian 5 columns x kBlurRows rows, sigma 10 = within 8% of a box filter,
 /// normalised kernel) and scale by kBlurRows: the result is ~ the number of pixels in the +-4-bin slab.
 inline void blurHistogram(cv::Mat& hist_matrix) {
-    cv::GaussianBlur(hist_matrix, hist_matrix, cv::Size(5, kBlurRows), 10, 10);
+    cv::GaussianBlur(hist_matrix, hist_matrix, cv::Size(kBlurCols, kBlurRows), 10, 10);
     hist_matrix *= static_cast<float>(kBlurRows);
 }
 
@@ -322,6 +375,46 @@ inline std::vector<cv::Rect> extractUVBoxes(const cv::Mat& hist_matrix, const um
     }
     if (p.enable_horizontal_merge) mergeNearbyUVBoxes(boxes, p);
     return boxes;
+}
+
+/// Continuation of a U-map box past its left / right edge (V6, umap_continuation_censor).
+///
+/// A box edge is either the end of an object or a segmentation border. A long wall is cut into fragments: its U-map line is
+/// diagonal, and a box ends where the line's runs in the next depth bins fall below the metric minimum length, although the wall
+/// goes on. The leading edge of such a fragment is pinned to the segmentation border, not to the wall, so its centroid slides
+/// along the wall with the camera (the same principle as the image-border truncation of SCOT-v2: a line end that is not a real
+/// end carries no longitudinal information, Mertz et al. 2013).
+///
+/// Test, with the detector's own point-of-interest test and no new threshold: a side continues if a cell just beyond that edge of
+/// the box is a point of interest (slab count >= minPoiCount of its row). "Just beyond" is the resolution of the smoothed
+/// histogram: kBlurCols/2 columns (the smoothing cannot resolve a narrower gap) and the depth bins of the box widened by
+/// kBlurRows/2 (the half height of the slab whose pixel count the point-of-interest test integrates), because the continuation of
+/// a diagonal line lies in the neighbouring depth bins. Beyond the box edge in its own rows the runs are maximal by
+/// construction, so only the neighbouring bins can show the continuation.
+/// A free-standing object has no cell above the threshold next to its box. An object whose U-map blob touches a wall
+/// (same depth, gap <= kBlurCols/2 columns) is flagged on that side; one that is a column run apart or in other depth bins is not.
+struct UVContinuation {
+    bool left = false;
+    bool right = false;
+};
+
+/// @param hist  blurred count histogram (blurHistogram)
+/// @param bb    box from extractUVBoxes. Its last column is bb.x + bb.width (extractUVBoxes builds the rect from the first and the
+///              last column of the run, so the width excludes the last column).
+inline UVContinuation uvBoxContinuation(const cv::Mat& hist, const cv::Rect& bb, const umapParams& p) {
+    UVContinuation c;
+    if (hist.empty() || hist.type() != CV_32F) return c;
+    const int r0 = std::max(0, bb.y - kBlurRows / 2), r1 = std::min(hist.rows, bb.y + bb.height + kBlurRows / 2);
+    const int first = bb.x, last = bb.x + bb.width;
+    for (int k = 1; k <= kBlurCols / 2; ++k) {
+        const int cl = first - k, cr = last + k;
+        for (int r = r0; r < r1; ++r) {
+            const float need = minPoiCount(r, p);
+            if (cl >= 0 && cl < hist.cols && hist.at<float>(r, cl) >= need) c.left = true;
+            if (cr >= 0 && cr < hist.cols && hist.at<float>(r, cr) >= need) c.right = true;
+        }
+    }
+    return c;
 }
 
 // ---------------------------------------------------------------------------

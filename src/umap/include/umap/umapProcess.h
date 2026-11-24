@@ -32,6 +32,8 @@ private:
 
     ros::Publisher bbox_3D_pub_;
     ros::Publisher marker_pub_;
+    ros::Publisher nonground_pub_;  // static channel: non-ground depth points (marking + clearing), camera frame
+    ros::Publisher ground_pub_;     // static channel: ground depth points (clearing only), camera frame
 
 
     // Define synchronization policy (ApproximateTime or ExactTime)
@@ -65,6 +67,7 @@ public:
 
     std::vector<cv::Rect> bounding_box_U; // store 2D bboxes extracted from histogram (width, depth)
     std::vector<cv::Rect> bounding_box_HW; // store 2D bboxes extracted from depth image (height, width)
+    std::vector<umap::UVContinuation> cont_U_; // U-map continuation flags, aligned with bounding_box_U (V6)
     std::vector<box3D> boxes3D; // store 3D boxes extracted from depth image (x, y, z, x_width, y_width, z_width) 
 
     int current_frame_ = 0;
@@ -88,6 +91,7 @@ public:
     cv::Mat visualizeUmap(const cv::Mat& hist_matrix, const cv::Mat& depth_val);
 
 private:
+    void publishStaticCloud(const std_msgs::Header& header, const cv::Mat& depth_val);
     cv::Mat extractRGBPointsInBox(const cv::Mat& depth_img, const cv::Mat& rgb_img, const box3D& box);
 };
 

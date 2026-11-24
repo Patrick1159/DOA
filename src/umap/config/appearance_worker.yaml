@@ -1,0 +1,30 @@
+# Appearance worker (appearance_worker.py). Private parameters of node /appearance_worker.
+# rgb_topic / depth_topic are overridden by the launch args of the same name.
+rgb_topic: /d400/color/image_raw                      # RGB image the detections come from
+depth_topic: /d400/aligned_depth_to_color/image_raw   # depth aligned to RGB (16UC1 mm or 32FC1 m)
+request_topic: /scot/appearance_request               # umap/AppearanceRequest (from the tracker)
+result_topic: /scot/appearance_result                 # umap/AppearanceResult
+# stats topic: ~stats (std_msgs/Float32MultiArray), field order = STATS_FIELDS in appearance_worker.py:
+#   batch_crops, batch_requests, clip_ms, latency_wall_ms, latency_stamp_ms, requests_total,
+#   dropped_total, no_rgb_total, no_depth_total, crops_total, crops_invalid_total
+
+ring_seconds: 1.0        # [s] image ring buffers keep stamps within this age of the newest
+ring_max_items: 60       # [-] hard cap on images per ring buffer
+max_pending: 4           # [-] latest requests kept; older ones are dropped (counted, no result sent)
+max_batch: 8             # [-] crops per CLIP forward (requests are never split; oversize request = own batch)
+wait_image_s: 0.2        # [s, wall] wait for a same-stamp image that is newer than the buffer; then give up
+
+use_depth_mask: true     # false: no depth subscription, plain box crops
+depth_int_scale: 0.001   # [m/unit] for integer depth images (16UC1 mm); float images are metres
+min_box_w: 10            # [px] clamped box smaller than this -> invalid (v1 MIN_ROI_WIDTH)
+min_box_h: 10            # [px] (v1 MIN_ROI_HEIGHT)
+min_fg_frac: 0.10        # [-] fraction of box pixels inside [depth_min, depth_max] below which the crop is invalid
+
+clip_model: ViT-B/32     # same as v1 ExtractorConfig.CLIP_MODEL_NAME; weights from ~/.cache/clip
+fp16: true               # false: fp32 on GPU
+preprocess_mode: clip    # clip: model's own transform (resize short side 224, centre crop; as v1)
+                         # pad:  centre-pad the crop to a square first, so nothing is cropped away
+boost_half: false        # true: halve the crop before the transform (v1 BOOST_CLIP=True)
+warmup: true             # run every batch size 1..warmup_max_batch twice at start (avoids first-call latency per shape)
+warmup_max_batch: 8      # [-] largest warmed batch; max(max_batch, app_max_per_frame of scot_tracker.yaml) so no real batch is cold
+ready_topic: /scot/appearance_ready   # std_msgs/Bool, latched: False while loading/warming up, True when the worker serves requests

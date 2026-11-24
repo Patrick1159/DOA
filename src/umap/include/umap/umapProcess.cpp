@@ -1,4 +1,6 @@
 #include "umapProcess.h"
+#include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/point_cloud2_iterator.h>
 
 /// @brief Initialize ROS subscribers & publishers (Constructor func)
 umapProcess::umapProcess() {
@@ -17,6 +19,20 @@ umapProcess::umapProcess() {
     marker_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("/umap/visualization/3D_bounding_boxes", 10);
 
     // Get params from params server
+    nh_.param("umap_node/static_cloud/enable", params_.static_cloud_enable, false);
+    nh_.param("umap_node/static_cloud/voxel_m", params_.static_cloud_voxel_m, 0.05f);
+    nh_.param("umap_node/static_cloud/ground_voxel_m", params_.static_cloud_ground_voxel_m, 0.10f);
+    nh_.param("umap_node/static_cloud/stride", params_.static_cloud_stride, 2);
+    nh_.param("umap_node/static_cloud/topic", params_.static_cloud_topic, std::string("/umap/nonground_points"));
+    nh_.param("umap_node/static_cloud/ground_topic", params_.static_cloud_ground_topic, std::string("/umap/ground_points"));
+    if (params_.static_cloud_enable) {
+        nonground_pub_ = nh_.advertise<sensor_msgs::PointCloud2>(params_.static_cloud_topic, 2);
+        ground_pub_ = nh_.advertise<sensor_msgs::PointCloud2>(params_.static_cloud_ground_topic, 2);
+        ROS_INFO("[umap] static-channel clouds ON: non-ground %s (voxel %.2f m), ground %s (voxel %.2f m), stride %d",
+                 params_.static_cloud_topic.c_str(), params_.static_cloud_voxel_m,
+                 params_.static_cloud_ground_topic.c_str(), params_.static_cloud_ground_voxel_m, params_.static_cloud_stride);
+    }
+
     nh_.param("umap_node/min_height_m", params_.min_height_m, 0.30f);
     nh_.param("umap_node/min_thickness_m", params_.min_thickness_m, 0.40f);
     for (const char* dep : {"threshold_point", "threshold_line"}) {
@@ -123,6 +139,8 @@ void umapProcess::syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, cons
                                                     ground, params_.ground_z_max);
         }
 
+        publishStaticCloud(depth_msg->header, depth_val);   // before the (slower) detection: the static channel has its own latency budget
+
         // Main Image Process
         ROS_INFO_STREAM("\033[30;43m[UMAP Module] Processing frame " << current_frame_++ << "\033[0m");
         cv::Mat hist_matrix = generateHistogramMatrix(depth_val);
@@ -145,6 +163,29 @@ void umapProcess::syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, cons
     } catch (std::exception& e) {
         ROS_ERROR("Error in sync callback: %s", e.what());
     }
+}
+
+
+/// @brief Static channel: voxel-downsampled non-ground / ground depth points in the camera frame (umap_core.h depthVoxelPoints).
+/// Without ground removal every valid pixel is non-ground and the ground cloud is empty.
+void umapProcess::publishStaticCloud(const std_msgs::Header& header, const cv::Mat& depth_val) {
+    if (!params_.static_cloud_enable) return;
+    auto fill = [&](ros::Publisher& pub, const std::vector<cv::Point3f>& pts) {
+        sensor_msgs::PointCloud2 cloud;
+        cloud.header = header;
+        sensor_msgs::PointCloud2Modifier mod(cloud);
+        mod.setPointCloud2FieldsByString(1, "xyz");
+        mod.resize(pts.size());
+        sensor_msgs::PointCloud2Iterator<float> ix(cloud, "x"), iy(cloud, "y"), iz(cloud, "z");
+        for (const auto& q : pts) { *ix = q.x; *iy = q.y; *iz = q.z; ++ix; ++iy; ++iz; }
+        pub.publish(cloud);
+    };
+    fill(nonground_pub_, umap::depthVoxelPoints(depth_val, current_ground_mask_, false, params_.fx, params_.fy, params_.px,
+                                                params_.py, std::max(params_.min_dist, 0.05f), params_.max_dist,
+                                                params_.static_cloud_voxel_m, params_.static_cloud_stride));
+    fill(ground_pub_, umap::depthVoxelPoints(depth_val, current_ground_mask_, true, params_.fx, params_.fy, params_.px,
+                                             params_.py, std::max(params_.min_dist, 0.05f), params_.max_dist,
+                                             params_.static_cloud_ground_voxel_m, params_.static_cloud_stride));
 }
 
 

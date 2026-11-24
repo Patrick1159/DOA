@@ -38,6 +38,11 @@ add_message_files(
   TrackerDetail.msg
   TrackerDetailArray.msg
   RematchStatistics.msg
+  ScotTrackMode.msg
+  ScotTrack.msg
+  ScotTrackArray.msg
+  AppearanceRequest.msg
+  AppearanceResult.msg
 )
 
 # Generate messages
@@ -145,10 +150,19 @@ target_link_libraries(detailed_match
     ${OpenCV_LIBRARIES}
 )
 
+# SCOT v2 tracker (ROS-free core in include/umap/scot/track_store.h)
+add_executable(scot_tracker src/scot_tracker_node.cpp)
+add_dependencies(scot_tracker ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(scot_tracker ${catkin_LIBRARIES} ${OpenCV_LIBRARIES})
+
 # Install targets
 install(TARGETS ${PROJECT_NAME} umap_extract coarse_match # static_transform_node rematch
     ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
     LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+    RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(TARGETS scot_tracker
     RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
