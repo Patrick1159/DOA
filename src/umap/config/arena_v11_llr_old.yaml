@@ -1,0 +1,67 @@
+# SCOT v1.1 in the Arena closed-loop harness (launch/arena_v11.launch, namespace /v11). 2026-11-23.
+# Detector block: geometric parameters of simulation.yaml (v1 paper sim), adapted to the Arena scot_disc RGB-D camera
+# (640x480, hfov 87 deg, fx = fy = 337.2, principal point 320.5 / 240.5, depth 32FC1 in metres, frame scot_disc/rgbd_camera_optical_frame),
+# mirroring harness/arena/scot/arena_perception.yaml where v1 has an equivalent parameter (camera, max_dist, hist_size).
+# v1 reads max_dist / min_dist / hist_size as int and has no ground-removal / metric-size parameters: those of arena_perception.yaml
+# (min_height_m, min_width_m, ground_*) do not exist here.
+umap_node:
+  threshold_point: 0.03
+  threshold_line: 2.0
+  min_length_line: 18        # simulation.yaml 30 px at fx 554 -> 30 * 337.2 / 554 = 18 px at the same angular width
+  row_downsample: 1
+  max_dist: 7                # m (depth_factor 1): arena_perception.yaml max_dist 7.0. Written as YAML int: umapProcess reads it with an int param
+  min_dist: 0                # (the bin at depth ~0 yields non-physical boxes, dropped in umap_bbox_extraction.cpp via box_geometry.h, ported from DOA b4c70ba)
+  hist_size: 175             # arena_perception.yaml: 7 m / 175 = 0.04 m per bin, as simulation.yaml 6 m / 150
+  depth_factor: 1.0
+  inverse_depth: false
+  camera_frame: "scot_disc/rgbd_camera_optical_frame"
+  camera:
+    fx: 337.2
+    fy: 337.2
+    cx: 320.5
+    cy: 240.5
+    px: 320.5                # umapProcess reads px / py
+    py: 240.5
+
+# Coarse tracker: simulation.yaml, output in odom (z up, floor z = 0), so the MIN_OBSTACLE_Z ground filter acts on the real height.
+tracker_node:
+  DYNAMIC_IOU_THRESHOLD: 0.0
+  DYNAMIC_DIST_THRESHOLD: 5.0
+  iou_weight: 0.2
+  dist_weight: 0.8
+  UNMATCHED_PUBLISH_TIMEOUT: 0.5
+  MAX_TRACKER_AGE: 10.0
+  DYNAMIC_VELOCITY_THRESHOLD: 0.0
+  DYNAMIC_VELOCITY_MAX: 100.0
+  SUSTAINED_VELOCITY_THRESHOLD: 0.3
+  SUSTAINED_VELOCITY_COUNT: 3
+  AVERAGE_DEPLACEMENT_THRESHOLD: 0.15
+  HISTORY_SIZE: 10
+  STATUS_HISTORY_SIZE: 10
+  MIN_CONSECUTIVE_FRAMES_FOR_STATUS_CHANGE: 3
+  MIN_OBSTACLE_Z: 0.1
+  COARSE_VIS_FRAME: "odom"
+  COARSE_OUTPUT_FRAME: "odom"
+
+# Fine stage output frame odom (v1.1 removed the old similarity / IoU / distance weights; code defaults for the rest).
+rematch_node:
+  MAX_TRACKER_AGE: 1.0
+  UNMATCHED_PUBLISH_TIMEOUT: 0.5
+  REMATCH_VIS_FRAME: "odom"
+  REMATCH_OUTPUT_FRAME: "odom"
+
+# v1.1 Kalman filter and LLR association: defaults of rosbag_v11_real.yaml, not re-fitted for the simulator.
+kf:
+  q_xy: 1.0
+  q_z: 0.05
+  GRAVITY_FRAME: "odom"      # z up, as the output frame here
+  a_d: 0.05
+  b_d: 0.01
+  a_l: 0.03
+  b_l: 0.01
+
+rematch:
+  GATE_CHI2: 11.34
+  BETA: 0.05
+  LLR_APP_CLIP: 4.0
+  # USE_APPEARANCE, APPEARANCE_CALIB_FILE (empty = no calibration: LLR_app = 0, WARN) and kf_log/DIR are set by the launch file.

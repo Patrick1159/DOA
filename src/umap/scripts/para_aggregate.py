@@ -7,6 +7,8 @@ This version uses ROS message_filters to time-synchronize SAM and CLIP messages
 so each pair is aggregated and published exactly once, avoiding races and
 mismatched frames.
 """
+import collections
+import threading
 import time
 import rospy
 import cv2
@@ -23,6 +25,7 @@ from scipy.spatial.transform import Rotation as R
 from config_manager import ExtractorConfig
 from model_manager import ModelManager
 from utils import ImageProcessor, ColorGenerator
+from node_helpers import VEL_FIELDS
 
 class ParaMsgAggregator:
     """Aggregate synchronized SAM and CLIP messages for ParaCLIP processing.
@@ -47,6 +50,14 @@ class ParaMsgAggregator:
         sync_queue = rospy.get_param("~sync_queue", 20)  # queue size for message filters
         self.passthrough_clip = rospy.get_param("~passthrough_clip", False)
         self.passthrough_sam = rospy.get_param("~passthrough_sam", False)
+        # velmeas (legacy/velmeas, switch 1): the base CLIP-triggered passthrough_sam path, plus the velocity measurement that
+        # masktrack_node publishes on /model_output/obstacles_sam (SAM slot) for the same stamp. Geometry and features stay the
+        # CLIP message's (exactly as in passthrough_sam); only meas_vel* come from the SAM-slot message. Off by default.
+        self.velmeas = rospy.get_param("~velmeas", False)
+        # switch B v2 (legacy/dyntest, stage coarse): the SAM-slot message (masktrack_node) holds EVERY observed track while the CLIP message holds only the
+        # latched ones, so the two are joined by exact stamp and the velocity is taken per box id (tolerant of the superset) instead of by an approximate-time
+        # pair of two messages whose box ids must match.
+        self.dyntest = bool(rospy.get_param('legacy/dyntest', False)) and str(rospy.get_param('dyntest/stage', 'coarse')) == 'coarse'
         if self.passthrough_clip and self.passthrough_sam:
             rospy.logwarn(
                 "Both passthrough_clip and passthrough_sam requested; "
@@ -74,6 +85,25 @@ class ParaMsgAggregator:
                                               self._clip_cache_callback)
             rospy.loginfo("ParaMsgAggregator initialized in passthrough_clip mode "
                           "(SAM-triggered, CLIP cached).")
+        elif self.passthrough_sam and self.velmeas and self.dyntest:
+            self._lock = threading.Lock()
+            self._vel_cache = collections.OrderedDict()    # stamp key (us) -> SAM-slot (velocity) message
+            self._clip_wait = collections.OrderedDict()    # stamp key (us) -> CLIP message waiting for its velocity message
+            self._max_key = 0
+            self.n_join = self.n_join_missing = self.n_join_flushed = 0
+            rospy.Subscriber('/model_output/obstacles_sam', Obstacles, self._vel_exact_callback, queue_size=50)
+            rospy.Subscriber('/model_output/obstacles_clip', Obstacles, self._clip_exact_callback, queue_size=50)
+            rospy.loginfo("ParaMsgAggregator initialized in passthrough_sam + velmeas + dyntest mode "
+                          "(exact-stamp join, velocity per box id from the SAM-slot superset).")
+        elif self.passthrough_sam and self.velmeas:
+            sam_sub = message_filters.Subscriber('/model_output/obstacles_sam', Obstacles)
+            clip_sub = message_filters.Subscriber('/model_output/obstacles_clip', Obstacles)
+            self.ts = message_filters.ApproximateTimeSynchronizer(
+                [sam_sub, clip_sub], queue_size=sync_queue, slop=sync_slop, allow_headerless=False
+            )
+            self.ts.registerCallback(self._velmeas_callback)
+            rospy.loginfo("ParaMsgAggregator initialized in passthrough_sam + velmeas mode "
+                          "(CLIP geometry/features, meas_vel* from the SAM-slot message of the same stamp).")
         elif self.passthrough_sam:
             # Passthrough mode: CLIP triggers publication and supplies both
             # geometry and appearance features. No SAM stream is consumed.
@@ -158,10 +188,105 @@ class ParaMsgAggregator:
         for attr in [
             'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
             'thickness', 'height', 'width', 'box_x', 'box_y',
-            'box_width', 'box_height', 'observed'
+            'box_width', 'box_height', 'observed',
+            'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
         ]:
             setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
         clip_as_geometry.binary_mask = clip_msg.binary_mask
+        self._synced_callback(clip_as_geometry, clip_msg)
+
+    @staticmethod
+    def _key(msg):
+        return int(round(msg.header.stamp.to_sec() * 1e6))
+
+    def _vel_exact_callback(self, vel_msg: Obstacles):
+        k = self._key(vel_msg)
+        with self._lock:
+            clip = self._clip_wait.pop(k, None)
+            if clip is None:
+                self._vel_cache[k] = vel_msg
+            self._max_key = max(self._max_key, k)
+            flush = self._flush_locked()
+        if clip is not None:
+            self._join_exact(vel_msg, clip)
+        for c in flush:
+            self._join_exact(None, c)
+
+    def _clip_exact_callback(self, clip_msg: Obstacles):
+        k = self._key(clip_msg)
+        with self._lock:
+            vel = self._vel_cache.pop(k, None)
+            if vel is None:
+                self._clip_wait[k] = clip_msg
+            self._max_key = max(self._max_key, k)
+            flush = self._flush_locked()
+        if vel is not None:
+            self._join_exact(vel, clip_msg)
+        for c in flush:
+            self._join_exact(None, c)
+
+    def _flush_locked(self):
+        """Drop velocity messages older than 5 s of stamps (they have no CLIP partner: that frame had no latched track) and release CLIP messages that
+        have waited for more than 1 s of stamps without their velocity message (published without a velocity, never silently lost). Caller holds the lock."""
+        for k in [k for k in self._vel_cache if k < self._max_key - 5_000_000]:
+            del self._vel_cache[k]
+        out = []
+        for k in [k for k in self._clip_wait if k < self._max_key - 1_000_000]:
+            out.append(self._clip_wait.pop(k))
+        return out
+
+    def _join_exact(self, vel_msg, clip_msg: Obstacles):
+        """passthrough_sam geometry (CLIP message) + the velocity fields of the SAM-slot message of the same stamp, matched per box id."""
+        clip_as_geometry = Obstacles()
+        clip_as_geometry.header = clip_msg.header
+        for attr in [
+            'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
+            'thickness', 'height', 'width', 'box_x', 'box_y',
+            'box_width', 'box_height', 'observed',
+            'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
+        ]:
+            setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
+        clip_as_geometry.binary_mask = clip_msg.binary_mask
+        # init_vel* (coarse -> fine) travel with the CLIP message's geometry
+        clip_as_geometry.init_vel = clip_msg.init_vel
+        clip_as_geometry.init_vel_cov = clip_msg.init_vel_cov
+        mv, mc, mn = [], [], []
+        if vel_msg is None:
+            self.n_join_flushed += 1
+            rospy.logwarn_throttle(5.0, "[Aggregator] dyntest: no velocity message for CLIP stamp "
+                                        f"{clip_msg.header.stamp.to_sec():.3f}; published without velocity")
+        else:
+            self.n_join += 1
+        idx = {int(b): i for i, b in enumerate(vel_msg.box_ids)} if vel_msg is not None else {}
+        for b in clip_msg.box_ids:
+            i = idx.get(int(b))
+            if i is None or len(vel_msg.meas_vel_n) <= i or len(vel_msg.meas_vel) < 3 * (i + 1) or len(vel_msg.meas_vel_cov) < 9 * (i + 1):
+                if vel_msg is not None:
+                    self.n_join_missing += 1
+                mv.extend([0.0] * 3); mc.extend([0.0] * 9); mn.append(0)
+            else:
+                mv.extend(vel_msg.meas_vel[3 * i:3 * i + 3]); mc.extend(vel_msg.meas_vel_cov[9 * i:9 * i + 9]); mn.append(int(vel_msg.meas_vel_n[i]))
+        clip_as_geometry.meas_vel, clip_as_geometry.meas_vel_cov, clip_as_geometry.meas_vel_n = mv, mc, mn
+        self._synced_callback(clip_as_geometry, clip_msg)
+
+    def _velmeas_callback(self, vel_msg: Obstacles, clip_msg: Obstacles):
+        """passthrough_sam geometry (CLIP message) + the velocity fields of the SAM-slot message of the same stamp."""
+        clip_as_geometry = Obstacles()
+        clip_as_geometry.header = clip_msg.header
+        for attr in [
+            'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
+            'thickness', 'height', 'width', 'box_x', 'box_y',
+            'box_width', 'box_height', 'observed',
+            'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
+        ]:
+            setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
+        clip_as_geometry.binary_mask = clip_msg.binary_mask
+        if list(vel_msg.box_ids) == list(clip_msg.box_ids):
+            for attr in VEL_FIELDS:
+                setattr(clip_as_geometry, attr, getattr(vel_msg, attr))
+        else:
+            rospy.logwarn_throttle(5.0, "[Aggregator] velmeas: box_ids of the SAM-slot and CLIP messages differ at stamp "
+                                        f"{clip_msg.header.stamp.to_sec():.3f}; no velocity for this frame")
         self._synced_callback(clip_as_geometry, clip_msg)
 
     def _synced_callback(self, sam_msg: Obstacles, clip_msg: Obstacles):
@@ -174,7 +299,8 @@ class ParaMsgAggregator:
             for attr in [
                 'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
                 'thickness', 'height', 'width', 'box_x', 'box_y',
-                'box_width', 'box_height', 'observed'
+                'box_width', 'box_height', 'observed',
+                'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
             ]:
                 setattr(aggregated_msg, attr, getattr(sam_msg, attr))
             
@@ -203,6 +329,8 @@ class ParaMsgAggregator:
             # without transforming centroid_* would produce the
             # "frame_id-says-odom-but-data-is-in-d435_link" lie that broke
             # downstream TF logic.
+            for attr in VEL_FIELDS + ('init_vel', 'init_vel_cov'):   # empty unless the SAM-slot message carries a velocity measurement (switch 1) / the coarse latch's birth velocity (switch B v2)
+                setattr(aggregated_msg, attr, getattr(sam_msg, attr))
             aggregated_msg.binary_mask = sam_msg.binary_mask
 
             # Copy CLIP features

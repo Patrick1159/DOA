@@ -1,0 +1,84 @@
+umap_node:
+  threshold_point: 0.03
+  threshold_line: 4.8
+  min_length_line: 25
+  row_downsample: 1
+  max_dist: 4500.0
+  min_dist: 0.0
+  hist_size: 250
+  depth_factor: 1000.0
+  inverse_depth: false
+  enable_horizontal_merge: true
+  merge_horizontal_gap: 300
+  merge_max_row_gap: 30
+  merge_min_vertical_overlap_ratio: 0.1
+  enable_adaptive_horizontal_merge: true
+  adaptive_merge_min_gap: 20
+  adaptive_merge_max_gap: 300
+  adaptive_merge_near_ratio: 0.25
+  adaptive_merge_far_ratio: 0.85
+  camera_frame: "d400_depth_optical_frame"
+  camera:
+    fx: 605.3289184570312
+    fy: 603.8843994140625
+    cx: 325.57720947265625
+    cy: 242.66864013671875
+
+tracker_node:
+  DYNAMIC_IOU_THRESHOLD: 0.07
+  DYNAMIC_DIST_THRESHOLD: 2.5
+  iou_weight: 0.3
+  dist_weight: 0.7
+  UNMATCHED_PUBLISH_TIMEOUT: 0.7
+  EXPANSION_RATE: 0.5
+  MAX_TRACKER_AGE: 0.7
+  DYNAMIC_VELOCITY_THRESHOLD: 0.15   # Youden-J maximiser, r3 coarse_tracks (was 0.10)
+  DYNAMIC_VELOCITY_MAX: 5.0
+  CANDIDATE_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_COUNT: 1
+  AVERAGE_DEPLACEMENT_THRESHOLD: 0.1
+  HISTORY_SIZE: 10
+  STATUS_HISTORY_SIZE: 3
+  MIN_CONSECUTIVE_FRAMES_FOR_STATUS_CHANGE: 1
+  COARSE_VIS_FRAME: "odom"
+
+rematch_node:
+  MAX_TRACKER_AGE: 1.0
+  UNMATCHED_PUBLISH_TIMEOUT: 0.5
+  EXPANSION_RATE: 3.0
+  REMATCH_VIS_FRAME: "odom"
+
+# v1.1 (docs: .planning/2026-11-23-kf-llr/spec.md).
+# Round-4 values (2026-11-24): fitted on the DEVELOPMENT bag multi_3_occlusion only (never the test bags), from the round-3 smoke logs
+# (smoke_r3/clip_vitb32, 1 bag / 1 run: preliminary), by calib.py part 2M with TRUTH association (--assoc truth): the sequence of each GT person is ALL
+# observed fine candidates carrying that person's CLEAR-MOT label, cut only at gaps > MAX_TRACKER_AGE (1.0 s), no gate (the tracker-association fit of
+# rounds 2-3 was selection-biased: detections gated out at run time never entered it). Maximum likelihood of the innovation sequence
+# (Mehra 1970; Bar-Shalom, Li & Kirubarajan 2001), GT only labels / cuts. b_d = b_l = 0 by the rule fixed before the fit (out-of-bag bootstrap CI of the
+# delta LL of the b-free fit includes 0). Calib dir: .planning/2026-11-23-kf-llr/calib_r4/r3logs_truth/ (report.md, params_proposed.yaml).
+# The fitted Gaussian model is NOT adequate: 5.5 % of the replayed innovations exceed the chi2(3) 99 % point (expected 1 %), median d^2 0.22 (expected 2.37);
+# q_xy is inflated by the heavy-tailed detection noise (report part 2M, tail table). Model deliberately unchanged this round.
+# tracker_node/DYNAMIC_VELOCITY_THRESHOLD = 0.15: Youden-J maximiser on the r3 coarse_tracks (calib_r4/r3logs_truth part 7). It was measured under r3 kinematics.
+# The CLIP appearance file was recalibrated on the r3 clip logs (CLEAR-MOT labels); dinov2 / resnet50 files are still the round-2 ones.
+# Kalman filter, shared by both trackers. Q(dt) = q * [[dt^3/3, dt^2/2],[dt^2/2, dt]] per axis.
+kf:
+  q_xy: 22.119   # m^2/s^3, horizontal axes (ML, truth association; profile 95% 19.96-24.6, sequence bootstrap 16.94-27.53)
+  q_z: 0.18404   # m^2/s^3, vertical axis (ML; profile 95% 0.089-0.403, sequence bootstrap 0.022-2.57)
+  # Q is defined in this gravity-aligned frame (z up) and rotated into the filter's output frame
+  # (here the camera optical frame) with G = R(output <- GRAVITY_FRAME), looked up per frame from TF.
+  # Assumes the frame is z-up (the replay's `odom` is the legacy camera frame, camera static and roughly level).
+  GRAVITY_FRAME: "odom"
+  # measurement noise of the U-box centroid, optical frame:
+  # sigma_d = a_d + b_d z^2 (optical axis), sigma_l = a_l + b_l z (lateral)
+  a_d: 0.036241  # m (ML; profile 95% 0.0358-0.0367, sequence bootstrap 0.0295-0.0476)
+  b_d: 0.0
+  a_l: 0.025677  # m (ML; profile 95% 0.0254-0.0259, sequence bootstrap 0.0214-0.0313)
+  b_l: 0.0
+
+# Fine stage: cost = -(kinematic LLR + appearance LLR). The appearance calibration file (per backbone,
+# config/appearance/appearance_llr_<backbone>_real.csv; clip_vitb32 = round-4 calibration on the r3 logs, calib_r4/r3logs_truth/; the other two = round 2, calib_r2b/) and the log dir are set by the launch file.
+rematch:
+  GATE_CHI2: 11.34     # chi2_{3,0.99}
+  BETA: 0.00873        # spatial density of new/false candidates, 1/m^3 (round 2, calib_r2b: 193 candidates / 866 frames / 25.53 m^3)
+  LLR_APP_CLIP: 4.0    # |LLR_app| <= 4
+  USE_APPEARANCE: true # the launch arg use_appearance overrides this (false = geometry-only ablation)

@@ -43,6 +43,10 @@ class ModelManager:
             self.fastsam_model = None
             self.clip_model = None
             self.clip_preprocess = None
+            self.backbone = self.config.APPEARANCE_BACKBONE
+            self.backbone_model = None   # dinov2_vits14 / resnet50 (CLIP uses clip_model)
+            self.backbone_tf = None
+            self.feature_dim = None
 
             if self.config.RUN_SAM:
                 rospy.loginfo("Loading FastSAM model...")
@@ -50,10 +54,16 @@ class ModelManager:
                 rospy.loginfo("FastSAM model loaded.")
 
             if self.config.RUN_CLIP:
-                rospy.loginfo("Loading CLIP model...")
-                self.clip_model, self.clip_preprocess = clip.load(
-                    self.config.CLIP_MODEL_NAME, device=self.device)
-                rospy.loginfo("CLIP model loaded.")
+                if self.backbone == "clip_vitb32":
+                    rospy.loginfo("Loading CLIP model...")
+                    self.clip_model, self.clip_preprocess = clip.load(
+                        self.config.CLIP_MODEL_NAME, device=self.device)
+                    rospy.loginfo("CLIP model loaded.")
+                    self.feature_dim = 512
+                else:
+                    self._load_backbone(self.backbone)
+                rospy.loginfo(f"Appearance backbone: {self.backbone}, "
+                              f"feature dim: {self.feature_dim}, device: {self.device}")
 
             rospy.loginfo("Models initialized successfully")
 
@@ -61,6 +71,117 @@ class ModelManager:
             rospy.logerr(f"Failed to initialize models: {e}")
             raise
     
+    def _load_backbone(self, name):
+        """Load the non-CLIP appearance backbone (frozen, eval, fp32) and its preprocessing.
+        dinov3_vits16: see its branch (HF format, own preprocessing).
+
+        Same extractors as tools/appearance_feat/extract_all.py: DINOv2 ViT-S/14 CLS token
+        and torchvision ResNet-50 IMAGENET1K_V1 global-average-pool, both with the
+        std_tf() preprocessing (Resize 256 bicubic, CenterCrop 224, ImageNet normalise).
+        """
+        import os
+        import torchvision
+        import torchvision.transforms as T
+        rospy.loginfo(f"Loading appearance backbone {name}...")
+        if name == "dinov2_vits14":
+            model = torch.hub.load(self.config.DINOV2_REPO, "dinov2_vits14",
+                                   source="local", pretrained=False)
+            model.load_state_dict(torch.load(self.config.DINOV2_WEIGHTS, map_location="cpu"))
+            self.feature_dim = 384
+        elif name == "dinov3_vits16":
+            # HF DINOv3ViTModel (needs transformers >= 4.56). Feature = pooler_output (= final-layernormed CLS token),
+            # preprocessing from preprocessor_config.json: direct resize to 224x224 (bilinear), ImageNet mean/std.
+            import json
+            from transformers import DINOv3ViTModel
+            ddir = self.config.DINOV3_DIR
+            pp = json.load(open(os.path.join(ddir, "preprocessor_config.json")))
+            hw = (pp["size"]["height"], pp["size"]["width"])
+            hf = DINOv3ViTModel.from_pretrained(ddir, local_files_only=True, torch_dtype=torch.float32)
+
+            class _Dinov3Pool(torch.nn.Module):
+                def __init__(self, m):
+                    super().__init__()
+                    self.m = m
+                def forward(self, x):
+                    o = self.m(pixel_values=x)
+                    return o.pooler_output if getattr(o, "pooler_output", None) is not None else o.last_hidden_state[:, 0]
+            model = _Dinov3Pool(hf)
+            self.feature_dim = hf.config.hidden_size
+            self.backbone_model = model.to(self.device).eval()
+            self.backbone_tf = T.Compose([
+                T.Resize(hw, interpolation=T.InterpolationMode.BILINEAR),
+                T.ToTensor(), T.Normalize(mean=pp["image_mean"], std=pp["image_std"])])
+            rospy.loginfo(f"Backbone {name} loaded (transformers {__import__('transformers').__version__}).")
+            return
+        elif name == "resnet50":
+            wpath = self.config.RESNET50_WEIGHTS
+            if wpath and os.path.isfile(wpath):
+                model = torchvision.models.resnet50(weights=None)
+                model.load_state_dict(torch.load(wpath, map_location="cpu"))
+            else:
+                rospy.logwarn(f"resnet50 weights file '{wpath}' not found, using torchvision cache/download")
+                model = torchvision.models.resnet50(
+                    weights=torchvision.models.ResNet50_Weights.IMAGENET1K_V1)
+            model.fc = torch.nn.Identity()
+            self.feature_dim = 2048
+        else:
+            raise ValueError(f"unknown appearance backbone '{name}'")
+        self.backbone_model = model.to(self.device).eval()
+        self.backbone_tf = T.Compose([
+            T.Resize(256, interpolation=T.InterpolationMode.BICUBIC), T.CenterCrop(224),
+            T.ToTensor(), T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+        rospy.loginfo(f"Backbone {name} loaded.")
+
+    def init_dump_backbones(self, names):
+        """Optional (~dump_backbones): load every listed backbone once, frozen eval fp32, next to the configured one.
+        The configured backbone is reused (not loaded twice). Each extra extractor is a ModelManager shell whose
+        extract_appearance_features_batch runs the same code path as the K5 switch (CLIP: halving boost + clip preprocess;
+        others: _load_backbone transform), so the dumped features are what the node would publish with that backbone."""
+        self.dump_models = {}
+        for n in names:
+            if n == self.backbone:
+                self.dump_models[n] = self
+                continue
+            m = object.__new__(ModelManager)
+            m.config, m.device, m.backbone = self.config, self.device, n
+            m.fastsam_model = m.clip_model = m.clip_preprocess = m.backbone_model = m.backbone_tf = m.feature_dim = None
+            if n == "clip_vitb32":
+                m.clip_model, m.clip_preprocess = clip.load(self.config.CLIP_MODEL_NAME, device=self.device)
+                m.feature_dim = 512
+            else:
+                m._load_backbone(n)
+            self.dump_models[n] = m
+            rospy.loginfo(f"[dump] loaded {n} (dim {m.feature_dim})")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            rospy.loginfo(f"[dump] models loaded: cuda allocated {torch.cuda.memory_allocated()/2**20:.0f} MiB")
+
+    def extract_dump_features(self, images, boost=True):
+        """{backbone: (N, D) L2-normalised features or None} for the same crops."""
+        return {n: m.extract_appearance_features_batch(images, boost=boost) for n, m in self.dump_models.items()}
+
+    def extract_appearance_features_batch(self, images, boost=True):
+        """Dispatch on the configured backbone. `boost` (halving) is CLIP-only, as in the pilot."""
+        if self.backbone == "clip_vitb32":
+            return self.extract_clip_features_batch(images, boost=boost)
+        return self.extract_backbone_features_batch(images)
+
+    def extract_backbone_features_batch(self, images):
+        """DINOv2 / ResNet-50 features for a list of BGR crops, one forward pass, L2-normalised."""
+        if not images:
+            return np.empty((0, self.feature_dim), dtype=np.float32)
+        try:
+            batch = torch.stack([
+                self.backbone_tf(PIL.Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB)))
+                for im in images]).to(self.device)
+            with torch.no_grad():
+                f = self.backbone_model(batch).float()
+                f = f / f.norm(dim=-1, keepdim=True)
+            return f.cpu().numpy()
+        except Exception as e:
+            rospy.logerr(f"Batch {self.backbone} feature extraction failed: {e}")
+            return None
+
     def extract_clip_features(self, image, boost=True):
         """Extract CLIP features from a single image."""
         try:

@@ -3,6 +3,11 @@
 CLIP process node, for parallel processing of images using FastSAM.
 """
 
+import sys
+import os
+import gzip
+import queue
+import threading
 import time
 import rospy
 import cv2
@@ -20,6 +25,96 @@ from node_helpers import (
     build_obstacles_message,
 )
 
+class FeatureDump:
+    """Optional (~dump_backbones, ~dump_dir): for every crop the node extracts, also run each listed backbone on the same crop and
+    append one row per (message stamp, detection index) to <dump_dir>/feat_<backbone>.csv.gz.
+    Row: stamp (%.6f, as in the fine-stage K6 logs), idx (index in the Obstacles message = K6 cand_idx), box_id, box_x, box_y,
+    box_w, box_h, meas_x, meas_y, meas_z (verification columns), dim, feat (space-separated L2-normalised floats).
+    A detection whose ROI is invalid (placeholder feature) has no row. The node's published feature is not touched."""
+
+    def __init__(self, model_manager, backbones, out_dir):
+        self.mm = model_manager
+        self.names = list(backbones)
+        self.dir = out_dir
+        os.makedirs(out_dir, exist_ok=True)
+        model_manager.init_dump_backbones(self.names)
+        self.files = {n: gzip.open(os.path.join(out_dir, "feat_%s.csv.gz" % n), "wt", compresslevel=4) for n in self.names}
+        for f in self.files.values():
+            f.write("stamp,idx,box_id,box_x,box_y,box_w,box_h,meas_x,meas_y,meas_z,dim,feat\n")
+        self.n_msgs = 0
+        self.n_rows = 0
+        self.failed = False
+        self.q = queue.Queue()
+        self.th = threading.Thread(target=self._worker, daemon=True)
+        self.th.start()
+        rospy.on_shutdown(self.close)
+
+    def write(self, msg, roi_data, boost):
+        """Called from the node callback: only copies the crops and builds the row prefixes; the extra backbones run in a worker thread
+        (a synchronous dump made the callback 5x slower and the publisher queue dropped 22 % of the frames)."""
+        if self.failed:
+            return
+        try:
+            stamp = msg.header.stamp.to_sec()
+            n = len(msg.box_ids)
+            has_meas = len(msg.meas_x) >= n and len(msg.meas_y) >= n and len(msg.meas_z) >= n
+            prefixes = []
+            for (i, box_id, _) in roi_data:
+                mx = ("%.6f,%.6f,%.6f" % (msg.meas_x[i], msg.meas_y[i], msg.meas_z[i])) if has_meas else ",,"
+                bx = ("%d,%d,%d,%d" % (msg.box_x[i], msg.box_y[i], msg.box_width[i], msg.box_height[i])) \
+                    if i < len(msg.box_x) and i < len(msg.box_width) else ",,,"
+                prefixes.append("%.6f,%d,%d,%s,%s" % (stamp, i, box_id, bx, mx))
+            self.q.put((prefixes, [np.array(d[2], copy=True) for d in roi_data], boost))
+        except Exception as e:
+            self.failed = True
+            rospy.logerr("[dump] feature dump disabled after error: %s" % e)
+
+    def _worker(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            prefixes, rois, boost = item
+            try:
+                if self.failed:
+                    continue
+                feats = self.mm.extract_dump_features(rois, boost)
+                for n in self.names:
+                    F = feats[n]
+                    if F is None:
+                        raise RuntimeError("backbone %s returned no features" % n)
+                    for k, pre in enumerate(prefixes):
+                        self.files[n].write("%s,%d,%s\n" % (pre, F.shape[1], " ".join("%.8g" % v for v in F[k])))
+                    self.files[n].flush()
+                self.n_msgs += 1
+                self.n_rows += len(prefixes)
+                if self.n_msgs % 200 == 0:
+                    rospy.loginfo("[dump] %d msgs, %d crops, queue %d; %s" % (self.n_msgs, self.n_rows, self.q.qsize(), self.mem_str()))
+            except Exception as e:
+                self.failed = True
+                rospy.logerr("[dump] feature dump disabled after error: %s" % e)
+
+    def mem_str(self):
+        if not torch.cuda.is_available():
+            return "cpu"
+        return "cuda peak allocated %.0f MiB, peak reserved %.0f MiB" % (
+            torch.cuda.max_memory_allocated() / 2**20, torch.cuda.max_memory_reserved() / 2**20)
+
+    def close(self):
+        self.q.put(None)           # drain the queue, then stop the worker
+        self.th.join(timeout=300)
+        for f in self.files.values():
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            with open(os.path.join(self.dir, "dump_meta.txt"), "w") as m:
+                m.write("backbones=%s\nmsgs=%d\ncrops=%d\nfailed=%s\n%s\n" % (",".join(self.names), self.n_msgs, self.n_rows, self.failed, self.mem_str()))
+        except Exception:
+            pass
+
+
 class ParaClipNode:
     def __init__(self):
         # Initialize configuration
@@ -34,6 +129,12 @@ class ParaClipNode:
         self.image_processor = ImageProcessor(self.config)
         self.color_generator = ColorGenerator(self.config.MAX_COLORS)
         
+        # Optional feature dump (off unless ~dump_backbones and ~dump_dir are set)
+        self.dump = None
+        if self.config.DUMP_BACKBONES and self.config.DUMP_DIR:
+            self.dump = FeatureDump(self.model_manager, self.config.DUMP_BACKBONES, self.config.DUMP_DIR)
+            rospy.loginfo("[dump] backbones %s -> %s" % (list(self.config.DUMP_BACKBONES), self.config.DUMP_DIR))
+
         # ROS interface
         self._setup_ros_interface()
         
@@ -147,7 +248,7 @@ class ParaClipNode:
         if roi_data and self.config.RUN_CLIP:
             batch_rois = [d[2] for d in roi_data]
             clip_start = time.time()
-            batch_features = self.model_manager.extract_clip_features_batch(
+            batch_features = self.model_manager.extract_appearance_features_batch(
                 batch_rois, boost=self.config.BOOST_CLIP)
             clip_time = time.time() - clip_start
             processing_stats['clip_time'] = clip_time
@@ -158,6 +259,8 @@ class ParaClipNode:
                     features[original_idx] = feat
                     valid_rois.append(roi_data[idx][2])
                     processing_stats['processed_count'] += 1
+            if self.dump is not None:
+                self.dump.write(obstacles_msg, roi_data, self.config.BOOST_CLIP)
         elif roi_data:
             # RUN_CLIP disabled — return dummy features
             for _, _, roi in roi_data:
@@ -256,12 +359,32 @@ def update_params(ExtractorConfig):
     ExtractorConfig.MIN_ROI_WIDTH = rospy.get_param('~min_roi_width', ExtractorConfig.MIN_ROI_WIDTH)
     ExtractorConfig.MIN_ROI_HEIGHT = rospy.get_param('~min_roi_height', ExtractorConfig.MIN_ROI_HEIGHT)
     ExtractorConfig.ENABLE_MASK_DEBUG = rospy.get_param('~enable_mask_debug', ExtractorConfig.ENABLE_MASK_DEBUG)
+    ExtractorConfig.APPEARANCE_BACKBONE = rospy.get_param('~appearance_backbone', ExtractorConfig.APPEARANCE_BACKBONE)
+    ExtractorConfig.DINOV2_REPO = rospy.get_param('~dinov2_repo', ExtractorConfig.DINOV2_REPO)
+    ExtractorConfig.DINOV2_WEIGHTS = rospy.get_param('~dinov2_weights', ExtractorConfig.DINOV2_WEIGHTS)
+    ExtractorConfig.DINOV3_DIR = rospy.get_param('~dinov3_dir', ExtractorConfig.DINOV3_DIR)
+    ExtractorConfig.RESNET50_WEIGHTS = rospy.get_param('~resnet50_weights', ExtractorConfig.RESNET50_WEIGHTS)
+    db = rospy.get_param('~dump_backbones', '')   # list, or comma-separated string; empty = off
+    if isinstance(db, str):
+        db = [t.strip() for t in db.split(',') if t.strip()]
+    ExtractorConfig.DUMP_BACKBONES = tuple(db)
+    ExtractorConfig.DUMP_DIR = rospy.get_param('~dump_dir', '')
+    for b in ExtractorConfig.DUMP_BACKBONES:
+        if b not in ExtractorConfig.APPEARANCE_BACKBONES:
+            raise ValueError(f"invalid ~dump_backbones entry '{b}', expected a subset of {ExtractorConfig.APPEARANCE_BACKBONES}")
+    if ExtractorConfig.APPEARANCE_BACKBONE not in ExtractorConfig.APPEARANCE_BACKBONES:
+        raise ValueError(f"invalid ~appearance_backbone '{ExtractorConfig.APPEARANCE_BACKBONE}', "
+                         f"expected one of {ExtractorConfig.APPEARANCE_BACKBONES}")
 
 def main():
     """Main function"""
     try:
         rospy.init_node("feature_extractor", anonymous=True)
-        update_params(ExtractorConfig)
+        try:
+            update_params(ExtractorConfig)
+        except ValueError as e:
+            rospy.logfatal(str(e))
+            sys.exit(1)
         extractor = ParaClipNode()
 
         rospy.loginfo("ParaClipNode node is running...")

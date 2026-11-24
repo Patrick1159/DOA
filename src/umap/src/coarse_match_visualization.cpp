@@ -1,3 +1,4 @@
+#include <limits>
 #include <umap/coarse_match.h>
 
 /// @brief Publish visualization information, including 3D cubes, text markers, and dynamic obstacle information (Obstacles message type).
@@ -200,7 +201,7 @@ void trackerNode::publishVisualization() {
             if (!resolveMapping(tracker_idx, tracker_index, tracker_id)) continue;
 
             // 0. Check if tracker is dynamic (state updated in matchAndUpdate)
-            if (!trackers_[tracker_index].isDynamic) continue; // Skip obstacles that are not consistently dynamic
+            if (umap::legacy::flags().dyntestCoarse() ? !trackers_[tracker_index].latched : !trackers_[tracker_index].isDynamic) continue; // Skip obstacles that are not consistently dynamic (v2: not latched)
 
             auto state = trackers_[tracker_index].getState();
 
@@ -272,8 +273,46 @@ void trackerNode::publishVisualization() {
     };
 
     // 3) Publish Obstacles message
-    auto publishObstaclesMsg = [this, &kFrameId, &kOutputFrame, &current_time, &resolveMapping]() {
+    // mode 0: v1 behaviour (and the superseded fine-stage dyntest build: every track); mode 1 (legacy/dyntest stage coarse): every observed or
+    // predicted-within-timeout track, tracker/observed_obstacles; mode 2: latched tracks only, tracker/dynamic_obstacles. Modes 1 and 2 carry init_vel*.
+    auto buildObstaclesMsg = [this, &kFrameId, &kOutputFrame, &current_time, &resolveMapping](int mode) {
         umap::Obstacles obstacles_msg;
+        const bool dyntest_all = umap::legacy::flags().dyntest;   // modes 0: every track exported under the fine-stage build; modes 1, 2 never use the speed rule
+        auto skipTrack = [mode, dyntest_all](const onboardDetector::ObstacleTracker& t) -> bool {
+            if (mode == 0) return !t.isDynamic && !dyntest_all;
+            if (mode == 2) return !t.latched;
+            return false;
+        };
+        auto pushInit = [mode, &obstacles_msg](const onboardDetector::ObstacleTracker& t) {
+            if (mode == 0) return;
+            const bool ok = t.latched && t.trig_init_ok;
+            for (int r = 0; r < 3; ++r) obstacles_msg.init_vel.push_back(ok ? static_cast<float>(t.trig_v[r]) : 0.0f);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) obstacles_msg.init_vel_cov.push_back(ok ? static_cast<float>(t.trig_cov(r, c)) : 0.0f);
+        };
+
+        // v1.1 (K3): every entry carries the raw detection it was associated with
+        // (output frame), its optical-axis depth and its covariance R (9 floats,
+        // row-major, output frame). Entries without a detection this frame get NaN.
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        auto pushMeas = [this, &obstacles_msg](int idx) {
+            const Eigen::Vector3d& m = curr_measurements_[idx];
+            const Eigen::Matrix3d& R = curr_R_[idx];
+            obstacles_msg.meas_x.push_back(m.x());
+            obstacles_msg.meas_y.push_back(m.y());
+            obstacles_msg.meas_z.push_back(m.z());
+            obstacles_msg.meas_depth.push_back(curr_depth_[idx]);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    obstacles_msg.meas_cov.push_back(R(r, c));
+        };
+        auto pushNoMeas = [&obstacles_msg, kNaN]() {
+            obstacles_msg.meas_x.push_back(kNaN);
+            obstacles_msg.meas_y.push_back(kNaN);
+            obstacles_msg.meas_z.push_back(kNaN);
+            obstacles_msg.meas_depth.push_back(kNaN);
+            for (int k = 0; k < 9; ++k) obstacles_msg.meas_cov.push_back(kNaN);
+        };
 
         // 3.1) First, publish matched dynamic trackers (existing behavior)
         for (const auto& mapping : id_mapping_) {
@@ -284,8 +323,8 @@ void trackerNode::publishVisualization() {
             int tracker_index = -1, tracker_id = -1;
             if (!resolveMapping(tracker_idx, tracker_index, tracker_id)) continue;
 
-            // 0. Check if tracker is dynamic (state updated in matchAndUpdate)
-            if (!trackers_[tracker_index].isDynamic) continue; // Skip obstacles that are not consistently dynamic
+            // 0. Check if tracker is dynamic (state updated in matchAndUpdate); legacy/dyntest: every matched track is exported (v2: observed message), latched tracks only (dynamic message)
+            if (skipTrack(trackers_[tracker_index])) continue; // Skip obstacles that are not consistently dynamic
 
             auto state = trackers_[tracker_index].getState();
 
@@ -309,7 +348,9 @@ void trackerNode::publishVisualization() {
 
             // Set observed field - true for matched trackers (they have current measurements)
             obstacles_msg.observed.push_back(true);
+            pushMeas(measurement_id);
             obstacles_msg.confidence.push_back(1.0f);  // confirmed dynamic
+            pushInit(trackers_[tracker_index]);
 
             // add obstacles path to obstacles_msg
             nav_msgs::Path his_path;
@@ -346,8 +387,8 @@ void trackerNode::publishVisualization() {
             double time_since_update = current_time.toSec() - tracker.getLastUpdateTime();
             if (time_since_update > params_.UNMATCHED_PUBLISH_TIMEOUT) continue; // stop after unmatched publish timeout
 
-            // Check dynamic status (state already refreshed in matchAndUpdate)
-            if (!tracker.isDynamic) continue;
+            // Check dynamic status (state already refreshed in matchAndUpdate); legacy/dyntest: every unmatched track within the timeout is exported
+            if (skipTrack(tracker)) continue;
 
             auto state = tracker.getState();
 
@@ -379,7 +420,9 @@ void trackerNode::publishVisualization() {
 
             // Set observed field - false for unmatched trackers that used dimension expansion
             obstacles_msg.observed.push_back(!tracker.was_dimension_expanded);
+            pushNoMeas(); // predicted entry: no detection this frame
             obstacles_msg.confidence.push_back(1.0f);  // confirmed dynamic, predictive publish
+            pushInit(tracker);
 
             // add obstacles path to obstacles_msg (use existing history_pos)
             nav_msgs::Path his_path;
@@ -414,6 +457,7 @@ void trackerNode::publishVisualization() {
         // are already published above.
         std::set<int> already_pub(obstacles_msg.box_ids.begin(), obstacles_msg.box_ids.end());
         for (const auto& mapping : id_mapping_) {
+            if (mode != 0) break;   // v2: no candidate early publish (undecided tracks stay out of the fine stage)
             int tracker_id_key = mapping.first;
             int measurement_id = mapping.second;
             int tracker_index = -1, tracker_id = -1;
@@ -441,6 +485,7 @@ void trackerNode::publishVisualization() {
             obstacles_msg.box_width.push_back(curr_boxes2D_raw_.width[measurement_id]);
             obstacles_msg.box_height.push_back(curr_boxes2D_raw_.height[measurement_id]);
             obstacles_msg.observed.push_back(true);
+            pushMeas(measurement_id);
             obstacles_msg.confidence.push_back(0.5f);  // candidate
 
             nav_msgs::Path his_path;
@@ -449,10 +494,29 @@ void trackerNode::publishVisualization() {
             obstacles_msg.obstacles_history_pos.push_back(his_path);
         }
 
-        // Publish obstacles message (downstream consumes via OUTPUT frame)
         obstacles_msg.header.stamp = current_time;
         obstacles_msg.header.frame_id = kOutputFrame;
-        obstacles_pub_.publish(obstacles_msg);
+        return obstacles_msg;
+    };
+
+    auto publishObstaclesMsg = [this, &buildObstaclesMsg, &current_time]() {
+        if (!umap::legacy::flags().dyntestCoarse()) {
+            // Publish obstacles message (downstream consumes via OUTPUT frame)
+            obstacles_pub_.publish(buildObstaclesMsg(0));
+            return;
+        }
+        // switch B v2: observed message first (masktrack_node starts the switch-1 readings), then the latched tracks as the dynamic message
+        const umap::Obstacles observed = buildObstaclesMsg(1);
+        const umap::Obstacles dynamic = buildObstaclesMsg(2);
+        // (stamp, box id) -> coarse track id of everything published at this stamp (box ids are the coarse track ids)
+        {
+            std::vector<uint32_t> bids(observed.box_ids.begin(), observed.box_ids.end());
+            std::vector<int> tids(bids.begin(), bids.end());
+            stamp_tracks_.record(current_time.toSec(), bids, tids);
+            latest_coarse_stamp_ = current_time.toSec();
+        }
+        observed_pub_.publish(observed);
+        obstacles_pub_.publish(dynamic);
     };
 
     // Orchestrate

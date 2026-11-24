@@ -20,7 +20,13 @@ _OBSTACLE_FIELDS = (
     'thickness', 'height', 'width',
     'box_x', 'box_y', 'box_width', 'box_height',
     'observed', 'confidence',
+    'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov',
 )
+
+
+# Switch 1 (tracked-point velocity, masktrack_node): per-obstacle velocity measurement carried in the SAM slot of the
+# aggregate path (empty arrays / meas_vel_n == 0: none). Not part of _OBSTACLE_FIELDS: the CLIP/SAM feature nodes do not copy them.
+VEL_FIELDS = ('meas_vel', 'meas_vel_cov', 'meas_vel_n')
 
 
 def convert_image_message(bridge, image_msg):
@@ -97,6 +103,9 @@ def build_obstacles_message(original_msg, features, binary_mask=None):
 
     for attr in _OBSTACLE_FIELDS:
         setattr(processed_msg, attr, getattr(original_msg, attr))
+    # switch B v2: the coarse latch's birth velocity (empty unless legacy/dyntest, stage coarse) travels with the geometry
+    processed_msg.init_vel = original_msg.init_vel
+    processed_msg.init_vel_cov = original_msg.init_vel_cov
 
     aligned_features = list(features)
     n_obstacles = len(original_msg.box_ids)

@@ -1,0 +1,107 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- SCOT front end for the Arena closed-loop harness (2026-11-24): base + switch 1 (tracked-point velocity measurement), config arena_v11.yaml (geometry-only: arena_v11_geo.yaml;
+         the previous v1.1 KF / LLR association config is arena_v11_llr_old.yaml). v1 detector + coarse tracker + CLIP worker + masktrack_node (FastSAM + KLT, velocity of tracked points)
+         + aggregator (passthrough_sam + velmeas) + fine tracker, all in the namespace /v11 so that nothing collides with the v2 umap_extract that the harness also runs.
+         Absolute topic names inside the v1.1 nodes (/umap/..., /model_output/..., /rematch/...) are remapped below into /v11/...; relative ones
+         (tracker/dynamic_obstacles, rematch/...) move with the namespace; parameters (umap_node/..., tracker_node/..., kf/..., rematch/...) live under /v11.
+         Output: /v11/rematch/tracker_details (umap/TrackerDetailArray, frame odom). Started by harness/arena/arena_scot_run.sh (frontend v11vel or v11velgeo) in a subshell that
+         sources the v1.1 overlay (/v11_ws) on top of the harness overlay; the bridge to the harness interface (v11_to_scotarray.py) is part of the harness launch.
+         The harness has /use_sim_time and the TF tree (odom -> base_link -> optical frame); no static transforms here. -->
+    <arg name="depth_topic" default="/scot_disc/rgbd/depth/image_raw" />
+    <arg name="rgb_topic" default="/scot_disc/rgbd/rgb/image_raw" />
+    <arg name="config" default="arena_v11.yaml" />
+    <arg name="ns" default="v11" />
+    <arg name="kf_log_dir" default="" />                 <!-- K6 logs (gzip CSV) go here; empty = off; the directory must exist -->
+    <arg name="appearance_calib_file" default="" />      <!-- "s,llr" CSV; empty = uncalibrated, LLR_app = 0 (WARN) -->
+    <arg name="use_appearance" default="true" />         <!-- only read by the LLR cost (legacy/cost false); under the base config the geometry-only ablation is arena_v11_geo.yaml -->
+    <arg name="appearance_backbone" default="clip_vitb32" />   <!-- clip_vitb32 | dinov2_vits14 | dinov3_vits16 | resnet50 -->
+    <!-- Optional feature dump of several backbones on the CLIP node's own crops (para_clipnode.py ~dump_backbones / ~dump_dir); empty = off. -->
+    <arg name="dump_backbones" default="" />
+    <arg name="dump_dir" default="" />
+    <!-- Switch 1 (tracked-point velocity): "true" starts masktrack_node, puts the aggregator into its velmeas mode and sets legacy/velmeas (same logic as pilot_v11_nosam.launch);
+         empty = keep the yaml value and do NOT start masktrack_node. -->
+    <arg name="legacy_velmeas" default="true" />
+    <!-- Switch B (velocity significance test for the dynamic decision), as pilot_v11_nosam.launch: "true" = coarse exports every track, fine exports only tracks that passed
+         the test on the switch-1 velocity (needs legacy_velmeas true); empty = keep the yaml value (false: today's speed rule). -->
+    <arg name="legacy_dyntest" default="" />
+    <!-- Persistence rule of the dynamic state under legacy_dyntest: "recent" (default, empty = keep the yaml/code default) or "latch" (dynamic at the first passing test, never reverts). -->
+    <arg name="dyntest_rule" default="" />
+    <!-- Switch B stage: "coarse" (default, empty = keep the yaml/code default): the significance test + latch L1 at the coarse stage (v2, 2026-11-24); "fine": the superseded fine-stage build, for reproducing old runs. -->
+    <arg name="dyntest_stage" default="" />
+    <!-- legacy/udepth_thresh (item C, 2026-11-25): "true" (default) = U-depth histogram as shipped; "false" = the v2 far-range scheme (ground removal from TF camera -> odom, pixel-count
+         histogram, point of interest = slab count >= fy * 0.3 m / z). Empty = keep the code default (true). Parameters of the v2 scheme (umap_node/min_height_m 0.30, ground_z_max 0.10, ground_frame odom) are
+         the code defaults = the Arena values of the v2 harness. -->
+    <arg name="legacy_udepth_thresh" default="true" />
+    <arg name="masktrack_W" default="0.3" />
+    <arg name="masktrack_fixed_frame" default="odom" />   <!-- world frame of the sim: odom = map = Gazebo world (identity), the TF root the camera pose is taken in at every point's own stamp -->
+    <!-- Seeding constants of masktrack_node (empty = the node's defaults: erode_it and min_dist scaled by fx/605.33 from (2, 6), seed_quality 0.001 since 2026-11-24) and its diagnostic point set (default off). -->
+    <arg name="masktrack_erode_it" default="" />
+    <arg name="masktrack_seed_quality" default="" />
+    <arg name="masktrack_diag_static" default="false" />
+
+    <param name="/use_sim_time" value="true" />
+
+    <group ns="$(arg ns)">
+        <rosparam command="load" file="$(find umap)/config/$(arg config)" />
+        <param name="legacy/velmeas" value="$(arg legacy_velmeas)" type="bool" unless="$(eval arg('legacy_velmeas') == '')" />
+        <param name="legacy/dyntest" value="$(arg legacy_dyntest)" type="bool" unless="$(eval arg('legacy_dyntest') == '')" />
+        <param name="dyntest/rule" value="$(arg dyntest_rule)" type="string" unless="$(eval arg('dyntest_rule') == '')" />
+        <param name="legacy/udepth_thresh" value="$(arg legacy_udepth_thresh)" type="bool" unless="$(eval arg('legacy_udepth_thresh') == '')" />
+    <param name="dyntest/stage" value="$(arg dyntest_stage)" type="string" unless="$(eval arg('dyntest_stage') == '')" />
+        <param name="kf_log/DIR" value="$(arg kf_log_dir)" />
+        <param name="rematch/APPEARANCE_CALIB_FILE" value="$(arg appearance_calib_file)" />
+        <param name="rematch/USE_APPEARANCE" value="$(arg use_appearance)" />
+
+        <!-- inputs -->
+        <remap from="/camera/aligned_depth_to_color/image_raw" to="$(arg depth_topic)" />
+        <remap from="/camera/color/image_raw" to="$(arg rgb_topic)" />
+        <!-- every absolute topic the v1.1 nodes publish or subscribe, moved into the namespace -->
+        <remap from="/umap/2D_bounding_boxes" to="/$(arg ns)/umap/2D_bounding_boxes" />
+        <remap from="/umap/3D_bounding_boxes" to="/$(arg ns)/umap/3D_bounding_boxes" />
+        <remap from="/umap/u_map" to="/$(arg ns)/umap/u_map" />
+        <remap from="/umap/visualization/bbox_rgb_visualization" to="/$(arg ns)/umap/visualization/bbox_rgb_visualization" />
+        <remap from="/umap/visualization/3D_bounding_boxes" to="/$(arg ns)/umap/visualization/3D_bounding_boxes" />
+        <remap from="/model_output/obstacles" to="/$(arg ns)/model_output/obstacles" />
+        <remap from="/model_output/obstacles_clip" to="/$(arg ns)/model_output/obstacles_clip" />
+        <remap from="/model_output/obstacles_sam" to="/$(arg ns)/model_output/obstacles_sam" />
+        <remap from="/model_output/velmeas_all" to="/$(arg ns)/model_output/velmeas_all" />
+        <remap from="/rematch/tracker_details" to="/$(arg ns)/rematch/tracker_details" />
+        <remap from="/rematch_statistics" to="/$(arg ns)/rematch_statistics" />
+        <remap from="/rematch_statistics_clip" to="/$(arg ns)/rematch_statistics_clip" />
+        <remap from="/rematch_statistics_aggregator" to="/$(arg ns)/rematch_statistics_aggregator" />
+        <remap from="/camera/current_pose" to="/$(arg ns)/camera/current_pose" />
+
+        <node pkg="umap" type="umap_extract" name="umap_node" output="screen" />
+        <node pkg="umap" type="coarse_match" name="coarse_match_tracker" output="screen" />
+        <node pkg="umap" type="detailed_match" name="detailed_match_tracker" output="screen" />
+        <!-- SAM OFF: para_sam_node not launched. The two python nodes run through their shebang (/home/patrick/miniconda3/envs/fastsam/bin/python3, a symlink to the py3.9 env of the image: torch, CLIP, scipy), as in pilot_v11_nosam.launch. -->
+        <node pkg="umap" type="para_clipnode.py" name="para_clip_node" output="screen">
+            <param name="image_topic" value="$(arg rgb_topic)" />
+            <param name="run_clip" value="true" />
+            <param name="appearance_backbone" value="$(arg appearance_backbone)" />
+            <param name="run_sam" value="false" />
+            <param name="dump_backbones" value="$(arg dump_backbones)" unless="$(eval arg('dump_backbones') == '')" />
+            <param name="dump_dir" value="$(arg dump_dir)" unless="$(eval arg('dump_dir') == '')" />
+        </node>
+        <node pkg="umap" type="para_aggregate.py" name="para_aggregate_node" output="screen">
+            <param name="passthrough_sam" value="true" />
+            <param name="velmeas" value="true" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')" />
+        </node>
+        <!-- Switch 1: publishes /model_output/obstacles_sam (remapped into /v11 above). masktrack_node reads the intrinsics, depth scale and camera frame of the detector with
+             ABSOLUTE parameter names (/umap_node/...), which in the harness are the v2 umap_extract's (other camera): remapped here to the /v11 copy loaded from the yaml. -->
+        <node pkg="umap" type="masktrack_node.py" name="masktrack_node" output="screen" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')">
+            <remap from="/umap_node/camera" to="/$(arg ns)/umap_node/camera" />
+            <remap from="/umap_node/depth_factor" to="/$(arg ns)/umap_node/depth_factor" />
+            <remap from="/umap_node/camera_frame" to="/$(arg ns)/umap_node/camera_frame" />
+            <remap from="/kf_log/DIR" to="/$(arg ns)/kf_log/DIR" />
+            <param name="image_topic" value="$(arg rgb_topic)" />
+            <param name="depth_topic" value="$(arg depth_topic)" />
+            <param name="W" value="$(arg masktrack_W)" />
+            <param name="fixed_frame" value="$(arg masktrack_fixed_frame)" />
+            <param name="erode_it" value="$(arg masktrack_erode_it)" type="int" unless="$(eval arg('masktrack_erode_it') == '')" />
+            <param name="seed_quality" value="$(arg masktrack_seed_quality)" type="double" unless="$(eval arg('masktrack_seed_quality') == '')" />
+            <param name="diag_static" value="true" if="$(eval str(arg('masktrack_diag_static')).lower() == 'true')" />
+        </node>
+    </group>
+</launch>

@@ -11,6 +11,9 @@
 */
 #include "umapType.h"
 #include "params.h"
+#include "udepth_thresh.h"
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 #include <message_filters/subscriber.h>
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
@@ -49,6 +52,13 @@ private:
     
     std::map<int, std::vector<TrackedCentroid>> centroid_history_; // bbox_id -> history
 
+    // Item C (legacy/udepth_thresh = false only): ground plane from TF (camera -> params_.ground_frame at the image stamp), as v2 umapProcess
+    tf2_ros::Buffer tf_buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
+    ros::WallTime tf_fail_since_;
+    bool tf_failing_ = false;
+    cv::Mat current_ground_mask_; // CV_8UC1, 255 = ground pixel (empty: nothing excluded)
+
 public:
     umapProcess();
 
@@ -62,6 +72,13 @@ public:
     void syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, const sensor_msgs::ImageConstPtr& rgb_msg); // Synchronized callback
 
     cv::Mat generateHistogramMatrix(const cv::Mat& depth_val);
+    /// legacy/udepth_thresh = false: camera -> ground TF at header.stamp. false (and a loud log) if unavailable; shuts the node down after
+    /// params_.tf_fatal_after_s without a transform (as v2).
+    bool lookupGroundPlane(const std_msgs::Header& header, umap::udt::GroundPlane& ground);
+    /// Ground mask of the depth image for the v2 scheme (image units -> metres by depth_factor); public for the unit test.
+    void setGroundPlane(const cv::Mat& depth_val, const umap::udt::GroundPlane& ground);
+    /// Point-of-interest threshold of histogram row `row`: v1.1 = threshold_point on the column fraction, legacy/udepth_thresh = false = metric slab count.
+    float poiThreshold(int row) const;
 
     void applyGaussianBlur(cv::Mat& hist_matrix);
     UVbox merge_two_UVbox(UVbox father, UVbox son); // A part of generate 2Dbox from histogram(extract_bb)

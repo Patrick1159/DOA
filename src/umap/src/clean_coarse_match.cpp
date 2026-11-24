@@ -2,6 +2,7 @@
 /// @brief Coarse match ROS node entry point — subscribers, publishers, parameter loading, callbacks, main()
 
 #include <umap/coarse_match.h>
+#include <umap/legacy_flags.h>
 #include <geometry_msgs/PointStamped.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
@@ -47,10 +48,55 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
     if (params_.COARSE_OUTPUT_FRAME.empty()) {
         params_.COARSE_OUTPUT_FRAME = params_.COARSE_VIS_FRAME;
     }
-    ROS_INFO("[Tracker] Node initialized");
+
+    umap::legacy::readFlags(nh_);
+
+    // v1.1 Kalman filter: process noise and depth-dependent measurement noise (see params.h)
+    nh_.param("kf/q_xy", params_.KF_Q_XY, 1.0);
+    nh_.param("kf/q_z", params_.KF_Q_Z, 0.05);
+    nh_.param("kf/a_d", params_.KF_A_D, 0.05);
+    nh_.param("kf/b_d", params_.KF_B_D, 0.01);
+    nh_.param("kf/a_l", params_.KF_A_L, 0.03);
+    nh_.param("kf/b_l", params_.KF_B_L, 0.01);
+    nh_.param("kf/GATE_CHI2", params_.KF_GATE_CHI2, 0.0);  // off by default: method change on hold (2026-11-24)
+    nh_.param("kf/GRAVITY_FRAME", params_.KF_GRAVITY_FRAME, std::string("odom"));
+    grav_ = umap::GravityRotation("Coarse tracker", params_.COARSE_OUTPUT_FRAME, params_.KF_GRAVITY_FRAME);
+
+    // K6 logs
+    nh_.param("kf_log/DIR", params_.KF_LOG_DIR, std::string(""));
+    if (!params_.KF_LOG_DIR.empty()) {
+        log_dets_.open(params_.KF_LOG_DIR, "coarse_dets.csv.gz",
+                       "stamp,box_idx,meas_x,meas_y,meas_z,depth,R00,R01,R02,R11,R12,R22");
+        log_nis_.open(params_.KF_LOG_DIR, "coarse_nis.csv.gz",
+                      "stamp,track_id,t_since_update,d2,logdetS,nu_x,nu_y,nu_z,outlier");
+        // switch B v2: the latch columns are appended only when the coarse-stage latch is on, so a flag-off file is unchanged
+        log_tracks_.open(params_.KF_LOG_DIR, "coarse_tracks.csv.gz",
+                         std::string("stamp,track_id,box_idx,x,y,z,vx,vy,vz,speed,is_dynamic,matched,dyn_inst,born,P00,P11,P22,P33,P34,P35,P44,P45,P55") +
+                             (umap::legacy::flags().dyntestCoarse() ? ",isDynamic_v1,latched,latch_stamp,T_trigger" : ""));
+        if (umap::legacy::flags().dyntestCoarse())
+            log_latch_.open(params_.KF_LOG_DIR, "coarse_latch.csv.gz", "stamp,box_id,track_id,n,T,pass,late,newly_latched,mapped,latest_coarse_stamp,latch_state_before");
+    }
+    // switch B v2 (legacy/dyntest, stage coarse): observed-track topic out, readings in. Topic names are relative / absolute exactly as the other topics
+    // of this node (the Arena launch remaps the absolute one into the /v11 namespace).
+    if (umap::legacy::flags().dyntestCoarse()) {
+        observed_pub_ = nh_.advertise<umap::Obstacles>("tracker/observed_obstacles", 10);
+        velmeas_sub_ = nh_.subscribe("/model_output/velmeas_all", 50, &trackerNode::velmeasCallback, this);
+        ROS_INFO("[Coarse tracker] legacy/dyntest stage coarse: significance test T > %.4f with latch L1; publishing tracker/observed_obstacles, "
+                 "subscribed to /model_output/velmeas_all", umap::dyntest::kChi2_3_99);
+    }
+    ROS_INFO("[Tracker] Node initialized (kf q_xy=%.3f q_z=%.3f gravity_frame='%s' output_frame='%s', R: a_d=%.3f b_d=%.3f a_l=%.3f b_l=%.3f, outlier gate chi2=%.2f, kf_log='%s')",
+             params_.KF_Q_XY, params_.KF_Q_Z, params_.KF_GRAVITY_FRAME.c_str(), params_.COARSE_OUTPUT_FRAME.c_str(),
+             params_.KF_A_D, params_.KF_B_D, params_.KF_A_L, params_.KF_B_L, params_.KF_GATE_CHI2, params_.KF_LOG_DIR.c_str());
 }
 
 trackerNode::~trackerNode() {
+    log_dets_.close();
+    log_nis_.close();
+    log_tracks_.close();
+    log_latch_.close();
+    if (umap::legacy::flags().dyntestCoarse())
+        ROS_INFO("[Tracker] latch: readings=%ld pass=%ld late=%ld late_and_latched=%ld latched_tracks=%ld unmapped=%ld", n_readings_, n_pass_, n_late_,
+                 n_late_latched_, n_latched_, n_unmapped_);
     ROS_INFO("[Tracker] Node shutting down");
 }
 
@@ -78,17 +124,27 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     std::vector<sensor_msgs::Image> masks;
     std::vector<size_t> kept_indices;  // original boxes3D_msg index per kept measurement
 
+    // Process-noise frame: G = R(output <- gravity) once per frame at the message stamp, set on every
+    // tracker before any predict / innovation of this frame (Q_out = G Q_grav G').
+    {
+        const Eigen::Matrix3d& G = grav_.update(tf_buffer_, stamp);
+        for (auto& tr : trackers_) tr.setGravityRotation(G);
+    }
+
+    // One TF lookup per frame at the measurement stamp. The same rotation C
+    // takes the point and its covariance into the output frame.
+    Eigen::Matrix3d C = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_src_out = Eigen::Vector3d::Zero();
     int tf_failure_count = 0;
-    for (size_t i = 0; i < boxes3D_msg.box_ids.size(); i++) {
+    const bool tf_ok = lookupSourceToOutput(source_frame, stamp, C, t_src_out);
+    if (!tf_ok) tf_failure_count = static_cast<int>(boxes3D_msg.box_ids.size());
+
+    std::vector<Eigen::Matrix3d> covariances;
+    std::vector<double> depths;
+    for (size_t i = 0; tf_ok && i < boxes3D_msg.box_ids.size(); i++) {
         Eigen::Vector3d measurement_src, measurement_out, size;
         measurement_src << boxes3D_msg.x[i], boxes3D_msg.y[i], boxes3D_msg.z[i];
-
-        if (!transformPointToOutputFrame(measurement_src, source_frame, stamp, measurement_out, tf_failure_count)) {
-            // TF lookup failed — skip this detection entirely. KF will only
-            // predict() for matched trackers in this frame, preserving
-            // output-frame state semantics. First failure is warned inside the helper.
-            continue;
-        }
+        measurement_out = C * measurement_src + t_src_out;
 
         // Ground filter: drop detections sitting on/below the floor.
         // Output frame z=0 is assumed to be the ground plane (true for
@@ -100,8 +156,14 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
             continue;
         }
 
+        // Measurement covariance from the optical-axis depth, rotated to the output frame.
+        const double z_cam = measurement_src.z();
+        const Eigen::Matrix3d R_out = C * opticalCovariance(z_cam) * C.transpose();
+
         size << boxes3D_msg.width[i], boxes3D_msg.height[i], boxes3D_msg.thickness[i];
         measurements.push_back(measurement_out);
+        covariances.push_back(R_out);
+        depths.push_back(z_cam);
         sizes.push_back(size);
         if (i < boxes3D_msg.mask.size()) {
             masks.push_back(boxes3D_msg.mask[i]);
@@ -109,6 +171,10 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
             masks.push_back(sensor_msgs::Image());
         }
         kept_indices.push_back(i);
+
+        log_dets_.row("%.6f,%zu,%.6f,%.6f,%.6f,%.6f,%.6g,%.6g,%.6g,%.6g,%.6g,%.6g\n",
+                      stamp.toSec(), i, measurement_out.x(), measurement_out.y(), measurement_out.z(), z_cam,
+                      R_out(0, 0), R_out(0, 1), R_out(0, 2), R_out(1, 1), R_out(1, 2), R_out(2, 2));
 
         ROS_INFO_STREAM("[Coarse tracker] Box " << i
                         << " src(" << source_frame << "): [" << measurement_src.transpose()
@@ -134,6 +200,9 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     }
 
     curr_measurements_ = measurements;
+    curr_R_ = covariances;
+    curr_depth_ = depths;
+    curr_kept_indices_ = kept_indices;
     curr_sizes_ = sizes;
     curr_masks_ = masks;
 
@@ -151,6 +220,10 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     // 2. Publish visualization
     publishVisualization();
 
+    log_dets_.flush();
+    log_nis_.flush();
+    log_tracks_.flush();
+
     const size_t total_boxes = boxes3D_msg.box_ids.size();
     ROS_INFO_STREAM("[Coarse tracker] Frame summary: " << measurements.size()
                     << " of " << total_boxes << " boxes kept"
@@ -160,50 +233,80 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     ROS_DEBUG_NAMED("Coarse tracker", "=================Frame end================");
 }
 
-/// @brief Transform a point from `source_frame` to COARSE_OUTPUT_FRAME at
-/// `stamp`. Returns false on lookup failure; caller MUST skip the affected
-/// measurement in that case (do not write a fallback value into KF state —
-/// that would mix frames).
-///
-/// @param tf_failure_count  Incremented on failure. On the first failure
-///                          (count == 0 before increment), logs a non-throttled
-///                          WARN. Subsequent failures in the same callback
-///                          invocation are logged at DEBUG.
-bool trackerNode::transformPointToOutputFrame(const Eigen::Vector3d& in,
-                                              const std::string& source_frame,
-                                              const ros::Time& stamp,
-                                              Eigen::Vector3d& out,
-                                              int& tf_failure_count) const {
-    const std::string& target = params_.COARSE_OUTPUT_FRAME;
-    if (source_frame.empty() || source_frame == target) {
-        out = in;
-        return true;
+/// @brief Switch B v2: /model_output/velmeas_all. One entry per observed detection of a coarse frame (box id = coarse track id, switch-1 velocity,
+/// covariance, n tracked points; n = 0: no reading). Each reading is applied to the coarse track that was published under that box id at that stamp:
+/// T = v' Sigma^-1 v > chi2_3(0.99) latches the track (L1, never reverts). The reading stays valid whenever it arrives (the latch is monotone); a reading
+/// that arrives after a newer coarse frame has been published is counted and logged as late. The coarse node is single-threaded (ros::spin), so the
+/// trackers are not shared with another thread.
+void trackerNode::velmeasCallback(const umap::Obstacles& msg) {
+    const double stamp = msg.header.stamp.toSec();
+    const bool frame_ok = msg.header.frame_id == params_.COARSE_OUTPUT_FRAME;
+    if (!frame_ok)
+        ROS_WARN_THROTTLE(5.0, "[Coarse tracker] velmeas_all frame '%s' differs from the coarse output frame '%s': T is rotation invariant and is used, but no init_vel is stored",
+                          msg.header.frame_id.c_str(), params_.COARSE_OUTPUT_FRAME.c_str());
+    const bool late = stamp_tracks_.isLate(stamp);
+    for (size_t i = 0; i < msg.box_ids.size(); ++i) {
+        const size_t n = i < msg.meas_vel_n.size() ? msg.meas_vel_n[i] : 0;
+        if (n == 0 || msg.meas_vel.size() < 3 * (i + 1) || msg.meas_vel_cov.size() < 9 * (i + 1)) continue;   // no reading for this entry
+        ++n_readings_;
+        const int track_id = stamp_tracks_.lookup(stamp, msg.box_ids[i]);
+        onboardDetector::ObstacleTracker* tr = nullptr;
+        if (track_id >= 0)
+            for (auto& t : trackers_)
+                if (t.track_id == track_id) { tr = &t; break; }
+        if (!tr) {   // the frame's record was pruned, the box was not published at that stamp, or the track has been removed since
+            ++n_unmapped_;
+            log_latch_.row("%.6f,%u,%d,%zu,nan,0,%d,0,0,%.6f,-1\n", stamp, msg.box_ids[i], track_id, n, late ? 1 : 0, latest_coarse_stamp_);
+            continue;
+        }
+        Eigen::Vector3d v(msg.meas_vel[3 * i], msg.meas_vel[3 * i + 1], msg.meas_vel[3 * i + 2]);
+        Eigen::Matrix3d S;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) S(r, c) = msg.meas_vel_cov[9 * i + 3 * r + c];
+        const int before = tr->latched ? 1 : 0;
+        const auto o = umap::latch::applyReading(*tr, v, S, stamp, frame_ok);
+        if (!o.tested) continue;
+        if (o.pass) ++n_pass_;
+        if (late) ++n_late_;
+        if (o.newly_latched) { ++n_latched_; if (late) ++n_late_latched_; }
+        log_latch_.row("%.6f,%u,%d,%zu,%.6g,%d,%d,%d,1,%.6f,%d\n", stamp, msg.box_ids[i], track_id, n, o.T, o.pass ? 1 : 0, late ? 1 : 0,
+                       o.newly_latched ? 1 : 0, latest_coarse_stamp_, before);
     }
-    geometry_msgs::PointStamped p_in, p_out;
-    p_in.header.stamp = stamp;
-    p_in.header.frame_id = source_frame;
-    p_in.point.x = in.x();
-    p_in.point.y = in.y();
-    p_in.point.z = in.z();
+    log_latch_.flush();
+}
+
+/// @brief Look up source_frame -> COARSE_OUTPUT_FRAME at `stamp`; p_out = C p_in + t.
+/// Returns false on lookup failure; the caller MUST skip every measurement of
+/// the frame in that case (do not write a fallback value into KF state — that
+/// would mix frames). Logs a WARN on failure.
+bool trackerNode::lookupSourceToOutput(const std::string& source_frame,
+                                       const ros::Time& stamp,
+                                       Eigen::Matrix3d& C,
+                                       Eigen::Vector3d& t) const {
+    const std::string& target = params_.COARSE_OUTPUT_FRAME;
+    C = Eigen::Matrix3d::Identity();
+    t = Eigen::Vector3d::Zero();
+    if (source_frame.empty() || source_frame == target) return true;
     try {
         // Wait for the transform — covers stamp-vs-now skew. 0.2s is
         // generous enough for real UMAP image timestamps that may lag
         // behind the TF buffer's latest available transform.
-        tf_buffer_.transform(p_in, p_out, target, ros::Duration(0.2));
+        geometry_msgs::TransformStamped tf = tf_buffer_.lookupTransform(target, source_frame, stamp, ros::Duration(0.2));
+        const auto& q = tf.transform.rotation;
+        C = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+        t << tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z;
     } catch (const tf2::TransformException& ex) {
-        if (tf_failure_count == 0) {
-            ROS_WARN("[Coarse tracker] TF lookup %s <- %s @ %.3f failed: %s — skipping measurement"
-                     " (further failures in this frame suppressed)",
-                     target.c_str(), source_frame.c_str(), stamp.toSec(), ex.what());
-        } else {
-            ROS_DEBUG("[Coarse tracker] TF lookup %s <- %s @ %.3f failed: %s — skipping measurement",
-                      target.c_str(), source_frame.c_str(), stamp.toSec(), ex.what());
-        }
-        tf_failure_count++;
+        ROS_WARN("[Coarse tracker] TF lookup %s <- %s @ %.3f failed: %s — skipping all measurements of this frame",
+                 target.c_str(), source_frame.c_str(), stamp.toSec(), ex.what());
         return false;
     }
-    out << p_out.point.x, p_out.point.y, p_out.point.z;
     return true;
+}
+
+Eigen::Matrix3d trackerNode::opticalCovariance(double z_cam) const {
+    const double sd = params_.KF_A_D + params_.KF_B_D * z_cam * z_cam; // along the optical axis
+    const double sl = params_.KF_A_L + params_.KF_B_L * z_cam;         // lateral
+    return Eigen::Vector3d(sl * sl, sl * sl, sd * sd).asDiagonal();
 }
 
 /// @brief Save 2D bounding boxes from the message.

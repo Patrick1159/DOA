@@ -350,6 +350,8 @@ void rematchNode::publishVisualization()
             continue;
         }
 
+        if (trackers_[tracker_idx].tentative) continue; // not yet confirmed: not shown, not published
+
         current_tracker_ids.insert(tracker_id);
 
         // Create and add obstacle bounding box marker

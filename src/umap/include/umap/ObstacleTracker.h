@@ -1,4 +1,3 @@
-
 /// @file: ObstacleTracker.h
 /// @brief: Header file for ObstacleTracker.cpp
 
@@ -6,7 +5,10 @@
 #define OBSTACLE_TRACKER_H
 
 #include <umap/KalmanFilter.h>
+#include <umap/legacy_flags.h>
 #include <Eigen/Dense>
+#include <limits>
+#include <string>
 #include <vector>
 
 namespace onboardDetector {
@@ -20,27 +22,97 @@ struct Obstacle {
     double timestamp;
 };
 
+/// Innovation statistics of the last measurement update (computed before the update was applied).
+struct UpdateStat {
+    bool valid = false;
+    double t_since_update = 0.0; // s since the previous real observation
+    double d2 = 0.0;             // nu' S^-1 nu
+    double logdetS = 0.0;        // ln |S|
+    Eigen::Vector3d nu = Eigen::Vector3d::Zero();
+};
+
+/// Constant-velocity Kalman tracker, state [x y z vx vy vz].
+///
+/// Time bookkeeping: `state_time_` is the time the KF state refers to. Every
+/// predict path goes through predictTo(t), which propagates by t - state_time_
+/// (nothing if the state is already at t). `lastUpdateTime` is a different
+/// quantity: the time of the last real observation (lifecycle, warm start).
 class ObstacleTracker {
 private:
     kalman_filter kf;
     bool initialized;
-    double dt;  // time step
 
     double lastUpdateTime; // last time observed, for manage lifecycle
-    
-    void initializeKalmanFilter();
-    void updateStateTransitionMatrix();
+    double state_time_;    // time the KF state refers to
+    double q_xy_, q_z_;    // white-noise-acceleration intensities (m^2/s^3), defined in the gravity frame
+    Eigen::Matrix3d G_ = Eigen::Matrix3d::Identity(); // rotation R(filter frame <- gravity frame), see makeQRot
+    UpdateStat last_stat_;
+    bool vel_init_external_ = false; // velocity state set by initVelocity(): no finite-difference warm start at the first update
+    double legacy_dt_ = 0.1; // v1 member `dt` (legacy/dt): set by every v1 dt computation, reused by the predict-with-expansion path
+
+    void initializeKalmanFilter(const Eigen::Matrix3d& R0);
+    /// Process noise used by every predict: 0.01 I (legacy/Q) or the rotated Q(dt).
+    Eigen::MatrixXd processNoise(double dt) const;
+    /// Measurement covariance actually used: 0.1 I (legacy/R) or the supplied R.
+    static Eigen::Matrix3d effectiveR(const Eigen::Matrix3d& R);
+    /// A(dt), Q(dt), predict.
+    void propagate(double dt);
+    /// v1 dt rule from lastUpdateTime (stored in legacy_dt_).
+    double legacyDtFrom(double t);
+    /// Filter part of a measurement update: predict, velocity warm start, innovation statistics, covariance update.
+    void filterUpdate(const Eigen::Vector3d& measurement, const Eigen::Matrix3d& R, double timestamp);
+    /// Observation bookkeeping: lastUpdateTime, position and velocity histories.
+    void recordObservation(const Eigen::Vector3d& measurement, double timestamp, int history_size);
+    /// Shared by update() and updateWithFeature().
+    void measurementUpdate(const Eigen::Vector3d& measurement, const Eigen::Matrix3d& R, double timestamp, int history_size);
 
 public:
-    ObstacleTracker();
-    void init(const Eigen::Vector3d& initial_pos, const Eigen::Vector3d& bounding_box_size, double timestamp, const int newtracker_id, const std::string& uuid);
-    void initWithFeature(const Eigen::Vector3d& initial_pos, const Eigen::Vector3d& bounding_box_size, const std::vector<float> feature, double timestamp, const int newtracker_id);
-    void update(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, double timestamp, int history_size = 10);
-    void updateWithFeature(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, std::vector<float> feature, double timestamp, int history_size = 10);
-    // Predict state when no measurement is available (does not change lastUpdateTime)
-    void predictOnly(double current_time = 0.0);
-    // Predict state with dimension expansion based on time since last update
+    /// q_xy, q_z: process-noise intensity of the horizontal / vertical axes of the gravity
+    /// frame (z up). G: rotation taking gravity-frame vectors into the filter's frame.
+    explicit ObstacleTracker(double q_xy = 1.0, double q_z = 0.05,
+                             const Eigen::Matrix3d& G = Eigen::Matrix3d::Identity());
+    /// Update G (the nodes call this once per frame, from TF, before any predict or innovation).
+    void setGravityRotation(const Eigen::Matrix3d& G) { G_ = G; }
+    const Eigen::Matrix3d& gravityRotation() const { return G_; }
+
+    /// Process noise of the discretised continuous white-noise-acceleration model,
+    /// state order [x y z vx vy vz]; per axis q * [[dt^3/3, dt^2/2],[dt^2/2, dt]].
+    static Eigen::MatrixXd makeQ(double dt, double q_xy, double q_z);
+    /// Q in the filter's frame: Gb Q_grav(dt) Gb', Gb = blockdiag(G, G) on [pos; vel], Q_grav = makeQ
+    /// (z = vertical of the gravity frame). Equals makeQ for G = I.
+    static Eigen::MatrixXd makeQRot(double dt, double q_xy, double q_z, const Eigen::Matrix3d& G);
+    /// Constant-velocity transition matrix.
+    static Eigen::MatrixXd makeA(double dt);
+    /// d2 = nu' S^-1 nu and ln|S| (Cholesky). Returns false if S is not positive definite.
+    static bool nis(const Eigen::Vector3d& nu, const Eigen::Matrix3d& S, double& d2, double& logdetS);
+
+    /// R0: covariance of the first detection; it becomes the position block of P0.
+    void init(const Eigen::Vector3d& initial_pos, const Eigen::Vector3d& bounding_box_size, double timestamp, const int newtracker_id, const std::string& uuid, const Eigen::Matrix3d& R0);
+    void initWithFeature(const Eigen::Vector3d& initial_pos, const Eigen::Vector3d& bounding_box_size, const std::vector<float> feature, double timestamp, const int newtracker_id, const Eigen::Matrix3d& R0);
+    /// R: covariance of this measurement, in the frame of the state.
+    void update(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, const Eigen::Matrix3d& R, double timestamp, int history_size = 10);
+    void updateWithFeature(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, const Eigen::Matrix3d& R, std::vector<float> feature, double timestamp, int history_size = 10);
+    /// Velocity measurement update (switch 1, tracked-point velocity): z = v, H_v = [0_3 I_3], R = Rv (used as given,
+    /// not replaced by the legacy 0.1 I). Applied to the current (post-position-update) state without a predict; same
+    /// covariance form as the position update (Joseph, or (I-KH)P under legacy/update). d2 = nu' S^-1 nu and logdetS are
+    /// computed before the update. Returns false (no update) if the tracker is uninitialised or S is not positive definite.
+    bool velocityUpdate(const Eigen::Vector3d& v, const Eigen::Matrix3d& Rv, double& d2, double& logdetS);
+    /// Switch B v2 (coarse-stage latch): birth with a measured velocity. Sets the KF velocity state to v and the velocity block of P to Pvv
+    /// (the covariance of the measurement that produced v), and suppresses the first-update finite-difference velocity warm start (it would
+    /// overwrite v). Call right after initWithFeature / init; refused (false) if the tracker is uninitialised or v / Pvv are not finite.
+    bool initVelocity(const Eigen::Vector3d& v, const Eigen::Matrix3d& Pvv);
+    bool velInitExternal() const { return vel_init_external_; }
+    /// Propagate the KF state to time t (no-op if the state is already at or past t).
+    void predictTo(double t);
+    /// Predict state when no measurement is available (does not change lastUpdateTime)
+    void predictOnly(double current_time);
+    /// Predict state with dimension expansion based on time since last update
     void predictOnlyWithDimensionExpansion(double current_time, double expansion_rate = 0.1);
+    /// Innovation nu = z - H x and S = H P H' + R of a candidate at time t. The state is
+    /// predicted to t on a copy; the tracker is not modified.
+    bool innovationAt(const Eigen::Vector3d& z, const Eigen::Matrix3d& R, double t, Eigen::Vector3d& nu, Eigen::Matrix3d& S) const;
+    const UpdateStat& getLastUpdateStat() const { return last_stat_; }
+    double getStateTime() const { return state_time_; }
     Obstacle getState() const; // Obstacle struct is {id + pos + vel + timestamp}, state of a tracker is the obstacle that represented
     bool isInitialized() const { return initialized; }
     double getLastUpdateTime() const { return lastUpdateTime; }
@@ -58,6 +130,7 @@ public:
     std::string track_uuid;
 
     bool isDynamic;
+    bool last_dynamic_inst = false; // instantaneous result of the last isDynamicTracker() call (K6 coarse_tracks log only)
     // Store the history of whether the tracker is dynamic
     std::vector<bool> isDynamicHistory;
     std::vector<Eigen::Vector3d> history_pos; // store the history of the tracker
@@ -68,6 +141,24 @@ public:
     int update_count; // Number of updates received
     bool was_dimension_expanded; // Flag to track if tracker was updated with dimension expansion
     float last_confidence = 1.0f; // last observation's confidence (forwarded to TrackerDetail)
+
+    // v1.1 r5 M-of-N confirmation (fine stage, see outlier_gate.h): a tentative track is not published.
+    bool tentative = false; // true until M hits within the first N frames
+    int conf_frames = 0;    // fine-stage messages since birth (the birth message is frame 1)
+    int conf_hits = 0;      // messages in which the track was assigned a measurement (birth counts)
+
+    // Switch B (legacy/dyntest, see dyntest.h): dynamic decision of the fine track. 0 = undecided (birth state), 1 = dynamic.
+    int dyn_state = 0;
+    // Switch B v2 (legacy/dyntest, coarse stage): latch L1. latched = a ① reading with T = v' Sigma^-1 v > chi2_3(0.99) was received for this coarse
+    // track (never reverts). The triggering reading (velocity, covariance, stamp, T) is stored and carried into the fine stage as init_vel.
+    bool latched = false;
+    double latch_stamp = std::numeric_limits<double>::quiet_NaN();   // stamp of the triggering reading
+    double T_trigger = std::numeric_limits<double>::quiet_NaN();
+    Eigen::Vector3d trig_v = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d trig_cov = Eigen::Matrix3d::Zero();
+    bool trig_init_ok = false;   // trig_v / trig_cov are expressed in the output frame and may be sent as init_vel
+    int birth_vel_src = 0;       // fine stage: 0 = born with KF default velocity (0, P_vv = 1), 1 = born with init_vel
+    double dyn_T_last = std::numeric_limits<double>::quiet_NaN(); // T = v' Sigma^-1 v of the last test (NaN: never tested)
 };
 
 }  // namespace onboardDetector

@@ -30,6 +30,16 @@ struct umapParams {
     float fy = 525.0;
     float px = 319.5;
     float py = 239.5;
+    bool legacy_nanbox = false;  // legacy/nanbox: v1 box geometry, no NaN-box filter
+
+    // Item C, used only with legacy/udepth_thresh = false (the v2 far-range scheme; values and names as the v2 umapParams, DOA/src/umap/include/umap/params.h)
+    float min_height_m = 0.30f;       // point of interest: slab pixel count >= fy * min_height_m / z_bin (v2 params.h:19)
+    bool ground_removal = true;       // v2 params.h:38
+    float ground_z_max = 0.10f;       // m above the ground plane: pixels below are ground (v2 params.h:39)
+    std::string ground_frame = "odom";  // z up, ground at z = ground_z_offset (v2 params.h:40)
+    float ground_z_offset = 0.0f;     // v2 params.h:41
+    float tf_timeout_s = 0.1f;        // wait for TF at the image stamp (v2 params.h:42)
+    float tf_fatal_after_s = 5.0f;    // ROS_FATAL + shutdown if no TF for this long, wall time (v2 params.h:43)
 };
 
 struct trackerParams{
@@ -62,6 +72,23 @@ struct trackerParams{
     // `odom` in the standard ROS convention).
     double MIN_OBSTACLE_Z = 0.1; // meters
 
+    // v1.1 Kalman filter: process noise (continuous white-noise acceleration,
+    // m^2/s^3) and the depth-dependent measurement model of the U-box centroid.
+    // In the camera optical frame R = diag(s_l(z)^2, s_l(z)^2, s_d(z)^2),
+    // s_d(z) = a_d + b_d z^2 along the optical axis, s_l(z) = a_l + b_l z laterally.
+    double KF_Q_XY = 1.0;
+    double KF_Q_Z = 0.05;
+    double KF_A_D = 0.05;
+    double KF_B_D = 0.01;
+    double KF_A_L = 0.03;
+    double KF_B_L = 0.01;
+    // v1.1 r5 outlier gate: a coarse association whose squared Mahalanobis distance exceeds this is an outlier
+    // (no update, the track coasts, the detection is not used to birth a track). chi2_{3,0.99}.
+    double KF_GATE_CHI2 = 0.0;   // <= 0: coarse outlier gate off (on hold pending user decision, 2026-11-24)
+    // Q is defined in this gravity-aligned frame (z up) and rotated into the filter's output frame.
+    std::string KF_GRAVITY_FRAME = "odom";
+    std::string KF_LOG_DIR = ""; // empty = no K6 logging
+
     double AVERAGE_DEPLACEMENT_THRESHOLD; // m threshold for average displacement of a tracker
     int HISTORY_SIZE; // 每个tracker的历史vel和pos留存长度
     int STATUS_HISTORY_SIZE; // 每个tracker的历史STATUS留存长度
@@ -69,14 +96,31 @@ struct trackerParams{
 };
 
 struct rematchParams{
-    double SIMILARITY_THRESHOLD;
-    double SIMILARITY_WEIGHT;
+    // v1.1 association cost = -(kinematic LLR + appearance LLR), gated by chi2
+    double GATE_CHI2 = 11.34;        // chi2_{3, 0.99}: gate on the squared Mahalanobis distance
+    double BETA = 0.05;              // spatial density of new/false candidates (1/m^3)
+    double LLR_APP_CLIP = 4.0;       // |LLR_app| is clipped to this value
+    bool USE_APPEARANCE = true;      // false: LLR_app = 0 (geometry-only ablation)
+    // v1.1 r5 M-of-N confirmation: a new fine track is tentative (not published) until it has CONFIRM_M hits in its
+    // first CONFIRM_N frames (fine-stage messages since birth, the birth frame is frame 1 and a hit); otherwise deleted.
+    // CONFIRM_M <= 1: confirmed at birth (round-4 behaviour).
+    int CONFIRM_M = 1;
+    int CONFIRM_N = 1;
+    std::string APPEARANCE_CALIB_FILE = ""; // CSV "s,llr"; empty/missing: LLR_app = 0 ("uncalibrated")
 
-    double DISTANCE_THRESHOLD;
-    double DISTANCE_WEIGHT;
+    // v1 fine-stage cost and gates, read only under legacy/cost (defaults = the v1 code defaults)
+    double SIMILARITY_THRESHOLD = 0.6;
+    double SIMILARITY_WEIGHT = 0.5;
+    double IOU_THRESHOLD = 0.5;       // < 0 disables the IoU gate
+    double IOU_WEIGHT = 0.5;
+    double DISTANCE_THRESHOLD = 0.1;
+    double DISTANCE_WEIGHT = 0.5;
 
-    double IOU_THRESHOLD;
-    double IOU_WEIGHT; // TODO: 在rematch中订阅yaml的参数更新
+    // Kalman filter process noise (same parameters as the coarse node)
+    double KF_Q_XY = 1.0;
+    double KF_Q_Z = 0.05;
+    std::string KF_GRAVITY_FRAME = "odom"; // frame in which Q is defined (z up), see trackerParams
+    std::string KF_LOG_DIR = ""; // empty = no K6 logging
 
     double MAX_TRACKER_AGE; // seconds, max age of a tracker without updates
     double UNMATCHED_PUBLISH_TIMEOUT; // seconds, how long to keep publishing unmatched trackers

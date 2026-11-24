@@ -25,6 +25,7 @@ find_package(catkin REQUIRED COMPONENTS
 find_package(PCL REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(ZLIB REQUIRED)  # K6 gzip logs
 
 # Add message files
 add_message_files(
@@ -38,6 +39,8 @@ add_message_files(
   TrackerDetail.msg
   TrackerDetailArray.msg
   RematchStatistics.msg
+  TrackFeedback.msg
+  TrackFeedbackArray.msg
 )
 
 # Generate messages
@@ -68,6 +71,7 @@ include_directories(
     ${EIGEN3_INCLUDE_DIRS}
     ${OpenCV_INCLUDE_DIRS}
     ${PCL_INCLUDE_DIRS}
+    ${ZLIB_INCLUDE_DIRS}
 )
 
 ## Declare a C++ library
@@ -137,12 +141,14 @@ target_link_libraries(coarse_match
     ${PROJECT_NAME}
     ${catkin_LIBRARIES}
     ${OpenCV_LIBRARIES}
+    ${ZLIB_LIBRARIES}
 )
 
 target_link_libraries(detailed_match
     ${PROJECT_NAME}
     ${catkin_LIBRARIES}
     ${OpenCV_LIBRARIES}
+    ${ZLIB_LIBRARIES}
 )
 
 # Install targets
@@ -158,3 +164,45 @@ install(DIRECTORY include/${PROJECT_NAME}/
     FILES_MATCHING PATTERN "*.h"
 )
 
+# Unit test of the Kalman tracker (Q(dt), predict paths, per-measurement R)
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(kf_test test/kf_test.cpp)
+  if(TARGET kf_test)
+    target_link_libraries(kf_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the legacy switches (work package V)
+  catkin_add_gtest(legacy_test test/legacy_test.cpp)
+  if(TARGET legacy_test)
+    target_link_libraries(legacy_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the round-5 outlier gate and M-of-N confirmation
+  catkin_add_gtest(outlier_test test/outlier_test.cpp)
+  if(TARGET outlier_test)
+    target_link_libraries(outlier_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the velocity measurement update (switch 1, legacy/velmeas)
+  catkin_add_gtest(velmeas_test test/velmeas_test.cpp)
+  if(TARGET velmeas_test)
+    target_link_libraries(velmeas_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the velocity significance test (switch B, legacy/dyntest)
+  catkin_add_gtest(dyntest_test test/dyntest_test.cpp)
+  if(TARGET dyntest_test)
+    target_link_libraries(dyntest_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the coarse-stage latch of switch B v2 (legacy/dyntest stage coarse)
+  catkin_add_gtest(coarse_latch_test test/coarse_latch_test.cpp)
+  if(TARGET coarse_latch_test)
+    target_link_libraries(coarse_latch_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the horizontal box merge switch of umap_extract (legacy/merge)
+  catkin_add_gtest(merge_test test/merge_test.cpp)
+  if(TARGET merge_test)
+    target_link_libraries(merge_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+  # Unit test of the U-depth threshold switch of umap_extract (legacy/udepth_thresh, item C)
+  catkin_add_gtest(udepth_thresh_test test/udepth_thresh_test.cpp)
+  if(TARGET udepth_thresh_test)
+    target_link_libraries(udepth_thresh_test ${PROJECT_NAME} ${catkin_LIBRARIES})
+  endif()
+endif()

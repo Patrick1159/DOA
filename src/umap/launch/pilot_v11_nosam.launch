@@ -1,0 +1,138 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- SCOT v1.1 (no SAM) perception for real-bag replay: v1 front end + KF with depth-dependent R
+         + LLR association in the fine stage. No rviz, no pointcloud_generator. -->
+    <arg name="rgb_topic" default="/d400/color/image_raw" />
+    <arg name="aligned_depth_topic" default="/d400/aligned_depth_to_color/image_raw" />
+    <arg name="config" default="rosbag_v11_real.yaml" />   <!-- per-scene config in umap/config -->
+    <arg name="run_clip" default="true" />
+    <!-- K6 logs (gzip CSV) are written here; empty = off. The directory must exist. -->
+    <arg name="kf_log_dir" default="" />
+    <arg name="appearance_backbone" default="clip_vitb32" />   <!-- clip_vitb32 | dinov2_vits14 | dinov3_vits16 | resnet50 -->
+    <!-- appearance LLR: calibration CSV "s,llr" (empty = uncalibrated, LLR_app = 0). Default = the real-domain file of the
+         selected backbone (round-2 calibration on multi_3_occlusion, config/appearance/). -->
+    <arg name="appearance_calib_file" default="$(find umap)/config/appearance/appearance_llr_$(arg appearance_backbone)_real.csv" />
+    <arg name="use_appearance" default="true" />
+    <!-- Optional feature dump of several backbones on the node's own crops (para_clipnode.py ~dump_backbones / ~dump_dir).
+         dump_backbones: comma-separated subset of clip_vitb32,dinov2_vits14,dinov3_vits16,resnet50; empty = off (default, nothing changes). -->
+    <arg name="dump_backbones" default="" />
+    <arg name="dump_dir" default="" />
+
+    <!-- Work package V: per-run override of one legacy/* switch from the command line (empty = keep the yaml value) -->
+    <arg name="legacy_dt" default="" />
+    <arg name="legacy_Q" default="" />
+    <arg name="legacy_R" default="" />
+    <arg name="legacy_update" default="" />
+    <arg name="legacy_dataflow" default="" />
+    <arg name="legacy_cost" default="" />
+    <arg name="legacy_placeholder" default="" />
+    <arg name="legacy_nanbox" default="" />
+    <!-- Switch 1 (tracked-point velocity measurement): "true" launches masktrack_node, puts the aggregator into its velmeas mode and
+         sets legacy/velmeas. Empty = keep the yaml value of legacy/velmeas, and masktrack_node is NOT launched (pass "true" together
+         with a yaml that has legacy/velmeas: true, e.g. rosbag_v11_base_vel.yaml). -->
+    <arg name="legacy_velmeas" default="" />
+    <!-- Switch 2 (track-guided instance selection): "true" (together with legacy_velmeas:=true and a yaml with legacy/instsel: true, e.g.
+         rosbag_v11_base_vel_inst.yaml) makes the fine stage publish /rematch/track_feedback and masktrack_node choose the instance by
+         kinematic gate + appearance gallery. Empty = keep the yaml value; nothing is published and the selection is box max-IoU. -->
+    <arg name="legacy_instsel" default="" />
+    <!-- Switch B (velocity significance test for the dynamic decision): "true" makes the coarse stage export every track and the fine stage export only the
+         tracks whose tracked-point velocity passed T = v' Sigma^-1 v > chi2_3(0.99) (needs legacy_velmeas:=true). Empty = keep the yaml value (false: today's speed rule). -->
+    <arg name="legacy_dyntest" default="" />
+    <!-- Persistence rule of the dynamic state under legacy_dyntest: "recent" (default, empty = keep the yaml/code default) or "latch" (dynamic at the first passing test, never reverts). -->
+    <arg name="dyntest_rule" default="" />
+    <!-- Switch B stage: "coarse" (default, empty = keep the yaml/code default): the significance test + latch L1 at the coarse stage (v2, 2026-11-24); "fine": the superseded fine-stage build, for reproducing old runs. -->
+    <arg name="dyntest_stage" default="" />
+    <!-- legacy/merge (2026-11-24): horizontal box merge of the U-depth extractor; "true" (default) = as shipped, "false" = no horizontal merge (as v2). Empty = keep the yaml value (code default true). -->
+    <arg name="legacy_merge" default="true" />
+    <!-- legacy/udepth_thresh (item C, 2026-11-25): "true" (default) = U-depth histogram as shipped (column-normalised fraction, threshold_point, no ground removal); "false" = the v2 far-range
+         scheme (ground removal from TF, pixel-count histogram, point of interest = slab count >= fy * 0.3 m / z). Empty = keep the yaml value (code default true).
+         With "false" the real bag needs (1) the ground plane: the bag has no TF to the floor, the launch TF puts the camera at the odom origin, level, so the floor is
+         at z = -camera height in odom: pass udepth_ground_z_offset:=-0.73 (floor fit of the depth image, 11 frames of multi_3_occlusion, intercept 0.719..0.748 m, median 0.731;
+         mocap pose z 0.70); (2) a TF for the frame of the aligned depth image (d400_color_optical_frame), published below, identical to the depth optical frame. -->
+    <arg name="legacy_udepth_thresh" default="true" />
+    <arg name="udepth_ground_z_offset" default="" />
+    <arg name="masktrack_W" default="0.3" />
+    <arg name="masktrack_fixed_frame" default="odom" />
+    <!-- Shi-Tomasi seeding quality level of masktrack_node (empty = the node's default; added 2026-11-24 for the quality 0.001 arm) -->
+    <arg name="masktrack_seed_quality" default="" />
+
+    <param name="use_sim_time" value="true" />
+
+    <rosparam command="load" file="$(find umap)/config/$(arg config)" />
+
+    <param name="legacy/dt" value="$(arg legacy_dt)" type="bool" unless="$(eval arg('legacy_dt') == '')" />
+    <param name="legacy/Q" value="$(arg legacy_Q)" type="bool" unless="$(eval arg('legacy_Q') == '')" />
+    <param name="legacy/R" value="$(arg legacy_R)" type="bool" unless="$(eval arg('legacy_R') == '')" />
+    <param name="legacy/update" value="$(arg legacy_update)" type="bool" unless="$(eval arg('legacy_update') == '')" />
+    <param name="legacy/dataflow" value="$(arg legacy_dataflow)" type="bool" unless="$(eval arg('legacy_dataflow') == '')" />
+    <param name="legacy/cost" value="$(arg legacy_cost)" type="bool" unless="$(eval arg('legacy_cost') == '')" />
+    <param name="legacy/placeholder" value="$(arg legacy_placeholder)" type="bool" unless="$(eval arg('legacy_placeholder') == '')" />
+    <param name="legacy/nanbox" value="$(arg legacy_nanbox)" type="bool" unless="$(eval arg('legacy_nanbox') == '')" />
+    <param name="legacy/velmeas" value="$(arg legacy_velmeas)" type="bool" unless="$(eval arg('legacy_velmeas') == '')" />
+    <param name="legacy/instsel" value="$(arg legacy_instsel)" type="bool" unless="$(eval arg('legacy_instsel') == '')" />
+    <param name="legacy/dyntest" value="$(arg legacy_dyntest)" type="bool" unless="$(eval arg('legacy_dyntest') == '')" />
+    <param name="dyntest/rule" value="$(arg dyntest_rule)" type="string" unless="$(eval arg('dyntest_rule') == '')" />
+    <param name="dyntest/stage" value="$(arg dyntest_stage)" type="string" unless="$(eval arg('dyntest_stage') == '')" />
+    <param name="legacy/merge" value="$(arg legacy_merge)" type="bool" unless="$(eval arg('legacy_merge') == '')" />
+    <param name="legacy/udepth_thresh" value="$(arg legacy_udepth_thresh)" type="bool" unless="$(eval arg('legacy_udepth_thresh') == '')" />
+    <param name="umap_node/ground_z_offset" value="$(arg udepth_ground_z_offset)" type="double" unless="$(eval arg('udepth_ground_z_offset') == '')" />
+
+    <param name="kf_log/DIR" value="$(arg kf_log_dir)" />
+    <param name="rematch/APPEARANCE_CALIB_FILE" value="$(arg appearance_calib_file)" />
+    <param name="rematch/USE_APPEARANCE" value="$(arg use_appearance)" />
+
+    <!-- Force optical-frame output so the fixed R (optical->legacy) applies downstream -->
+    <param name="tracker_node/COARSE_OUTPUT_FRAME" value="d400_depth_optical_frame" />
+    <param name="rematch_node/REMATCH_OUTPUT_FRAME" value="d400_depth_optical_frame" />
+
+    <!-- The configs set COARSE_VIS_FRAME/REMATCH_VIS_FRAME to "odom", which stamps RViz markers
+         with frame_id=odom directly using raw optical-frame-valued coordinates. Override to the
+         camera optical frame so markers go through the TF chain below. -->
+    <param name="tracker_node/COARSE_VIS_FRAME" value="d400_depth_optical_frame" />
+    <param name="rematch_node/REMATCH_VIS_FRAME" value="d400_depth_optical_frame" />
+
+    <node pkg="umap" type="umap_extract" name="umap_node" output="screen">
+        <remap from="/camera/aligned_depth_to_color/image_raw" to="$(arg aligned_depth_topic)"/>
+        <remap from="/camera/color/image_raw" to="$(arg rgb_topic)" />
+    </node>
+    <node pkg="umap" type="coarse_match" name="coarse_match_tracker" output="screen" />
+    <node pkg="umap" type="detailed_match" name="detailed_match_tracker" output="screen" />
+    <!-- SAM OFF: para_sam_node not launched -->
+    <node pkg="umap" type="para_clipnode.py" name="para_clip_node" output="screen">
+        <param name="image_topic" value="$(arg rgb_topic)" />
+        <param name="run_clip" value="$(arg run_clip)" />
+        <param name="appearance_backbone" value="$(arg appearance_backbone)" />
+        <!-- SAM OFF: do not load the unused FastSAM weights in this process either -->
+        <param name="run_sam" value="false" />
+        <param name="dump_backbones" value="$(arg dump_backbones)" unless="$(eval arg('dump_backbones') == '')" />
+        <param name="dump_dir" value="$(arg dump_dir)" unless="$(eval arg('dump_dir') == '')" />
+    </node>
+    <node pkg="umap" type="para_aggregate.py" name="para_aggregate_node" output="screen">
+        <!-- SAM OFF: CLIP-triggered, CLIP geometry (as simulation.launch passthrough_sam = not use_sam) -->
+        <param name="passthrough_sam" value="true" />
+        <param name="velmeas" value="true" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')" />
+    </node>
+    <!-- Switch 1: tracked-point velocity measurement; publishes /model_output/obstacles_sam (the SAM slot of the aggregate path) -->
+    <node pkg="umap" type="masktrack_node.py" name="masktrack_node" output="screen" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')">
+        <param name="image_topic" value="$(arg rgb_topic)" />
+        <param name="depth_topic" value="$(arg aligned_depth_topic)" />
+        <param name="W" value="$(arg masktrack_W)" />
+        <param name="fixed_frame" value="$(arg masktrack_fixed_frame)" />
+        <param name="seed_quality" value="$(arg masktrack_seed_quality)" type="double" unless="$(eval arg('masktrack_seed_quality') == '')" />
+        <param name="instsel" value="true" if="$(eval str(arg('legacy_instsel')).lower() == 'true')" />
+        <param name="appearance_backbone" value="$(arg appearance_backbone)" />
+    </node>
+    <node pkg="umap" type="statistics.py" name="tracker_statistics" output="screen"/>
+
+    <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_odom"
+          args="-2.3 0.3 -0.1 0 0 0 world odom" />
+    <node pkg="tf2_ros" type="static_transform_publisher" name="odom_to_t265_link"
+          args="0 0 0 0 0 0 odom t265_link" />
+    <!-- Optical-frame axis remap (yaw=-90, roll=-90): legacy_x=optical_z, legacy_y=-optical_x,
+         legacy_z=-optical_y -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="t265_to_d400_depth_optical_frame"
+          args="0 0 0 -1.5707963 0 -1.5707963 t265_link d400_depth_optical_frame" />
+    <!-- frame of the aligned depth image on the real bag; only needed by the ground-plane TF lookup of legacy_udepth_thresh:=false (the depth-to-color offset of about 1.5 cm is ignored) -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="depth_to_color_optical_frame" if="$(eval str(arg('legacy_udepth_thresh')).lower() == 'false')"
+          args="0 0 0 0 0 0 d400_depth_optical_frame d400_color_optical_frame" />
+</launch>

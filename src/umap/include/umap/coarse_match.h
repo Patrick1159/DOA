@@ -4,6 +4,10 @@
 #include <umap/ObstacleTracker.h>
 #include <umap/umapType.h>
 #include <umap/params.h>
+#include <umap/gz_log.h>
+#include <umap/coarse_latch.h>
+#include <umap/Obstacles.h>
+#include <umap/gravity_rotation.h>
 #include <Eigen/Dense>
 #include <vector>
 #include <ros/ros.h>
@@ -35,10 +39,22 @@ private:
     ros::Publisher marker_pub_;
     ros::Publisher text_marker_pub_;
     ros::Publisher path_pub_;
-    ros::Publisher obstacles_pub_; // Publisher for obstacles message
+    ros::Publisher obstacles_pub_; // Publisher for obstacles message (tracker/dynamic_obstacles)
+    // switch B v2 (legacy/dyntest, stage coarse): tracker/observed_obstacles (every observed track) out, /model_output/velmeas_all (switch-1 readings) in
+    ros::Publisher observed_pub_;
+    ros::Subscriber velmeas_sub_;
+    umap::latch::StampTrackMap stamp_tracks_;   // (stamp, box id) -> coarse track id of the published frames
+    umap::GzCsv log_latch_;                     // coarse_latch.csv.gz: one row per received reading
+    double latest_coarse_stamp_ = -1.0;
+    long n_readings_ = 0, n_pass_ = 0, n_late_ = 0, n_late_latched_ = 0, n_latched_ = 0, n_unmapped_ = 0;
+    /// /model_output/velmeas_all callback: apply every reading with n > 0 to its coarse track (latch L1)
+    void velmeasCallback(const umap::Obstacles& msg);
 
     std::vector<onboardDetector::ObstacleTracker> trackers_; // Global list of trackers
-    std::vector<Eigen::Vector3d> curr_measurements_; // x, y, z
+    std::vector<Eigen::Vector3d> curr_measurements_; // x, y, z (output frame)
+    std::vector<Eigen::Matrix3d> curr_R_;            // measurement covariance of each kept detection, output frame
+    std::vector<double> curr_depth_;                 // optical-axis depth z_cam of each kept detection (m)
+    std::vector<size_t> curr_kept_indices_;          // original coarse_dets box index of each kept detection (K6 coarse_tracks)
     std::vector<Eigen::Vector3d> curr_sizes_; // width, height, thickness
     std::vector<sensor_msgs::Image> curr_masks_; // Store masks for each bounding box
     umap::BoundingBoxes2D curr_boxes2D_raw_; // raw 2D boxes from message
@@ -57,18 +73,27 @@ private:
     // motion (no fake-dynamic-obstacle artifacts during turns).
     tf2_ros::Buffer tf_buffer_;
     tf2_ros::TransformListener tf_listener_;
+    umap::GravityRotation grav_; // G = R(COARSE_OUTPUT_FRAME <- kf/GRAVITY_FRAME), Q is defined in the gravity frame
 
-    /// @brief Transform a 3D point from `source_frame` to COARSE_OUTPUT_FRAME
-    /// at `stamp`. On lookup failure, returns false — caller MUST skip the KF
-    /// update for that detection (only predict() is allowed). Do not silently
-    /// fall back to a different frame, which would pollute KF state semantics.
-    /// @param tf_failure_count  Incremented on failure; first failure logs
-    ///                          WARN, subsequent failures log DEBUG.
-    bool transformPointToOutputFrame(const Eigen::Vector3d& in,
-                                     const std::string& source_frame,
-                                     const ros::Time& stamp,
-                                     Eigen::Vector3d& out,
-                                     int& tf_failure_count) const;
+    /// @brief Look up the transform source_frame -> COARSE_OUTPUT_FRAME at `stamp`
+    /// once per frame. A point p maps to C*p + t, a covariance R to C*R*C'.
+    /// On lookup failure returns false — caller MUST skip the KF update for the
+    /// frame's detections (only predict() is allowed). Do not silently fall back
+    /// to a different frame, which would pollute KF state semantics.
+    bool lookupSourceToOutput(const std::string& source_frame,
+                              const ros::Time& stamp,
+                              Eigen::Matrix3d& C,
+                              Eigen::Vector3d& t) const;
+
+    /// Measurement covariance in the optical frame for a detection at depth z (m):
+    /// diag(s_l(z)^2, s_l(z)^2, s_d(z)^2).
+    Eigen::Matrix3d opticalCovariance(double z_cam) const;
+
+    // K6 logs (gzip CSV in params_.KF_LOG_DIR; no-ops when the dir is empty)
+    umap::GzCsv log_dets_;
+    umap::GzCsv log_nis_;
+    umap::GzCsv log_tracks_;
+    void logCoarseTracks(double stamp, const std::set<int>& born_ids);
 
     std::map<int, std::vector<geometry_msgs::PoseStamped>> tracker_paths_; // Store historical positions for each tracker
     const size_t max_path_length_ = 100; // Maximum number of historical positions to store
