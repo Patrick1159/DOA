@@ -57,6 +57,7 @@ private:
     std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
     ros::WallTime tf_fail_since_;
     bool tf_failing_ = false;
+    bool visualize_ = true; // D1: publish u_map / RGB-box image / 3D markers (param umap_node/visualize); the box messages are published either way
     cv::Mat current_ground_mask_; // CV_8UC1, 255 = ground pixel (empty: nothing excluded)
 
 public:
@@ -93,6 +94,10 @@ public:
     void visualize_rgb_bboxes(const ros::Time& stamp, const cv::Mat& depth_val);
 
     void extract_3Dbox(const ros::Time& stamp, const cv::Mat& depth_val);
+    /// D1: RGB image with the current frame's 2D boxes (bounding_box_HW) drawn green; published on bbox_rgb_visualization. Call after the box messages are out.
+    void publishRgbBoxVisualization(const ros::Time& stamp);
+    /// D1: RViz MarkerArray of boxes3D; published on visualization/3D_bounding_boxes. Call after the box messages are out.
+    void publishBoxMarkers();
     cv::Mat visualizeUmap(const cv::Mat& hist_matrix, const cv::Mat& depth_val);
 
 private:

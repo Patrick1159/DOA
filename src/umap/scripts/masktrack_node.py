@@ -78,6 +78,11 @@ W_DEFAULT, SPAN_FRAC, N_PUB_MIN, SIGMA_FLOOR = 0.3, 0.8, 10, 0.10
 MAD_SCALE = 1.4826
 TOL = 5e-3                                      # stamp tolerance between a frame and its Obstacles message (same stamp in practice)
 KEEP_NO_MASK_S = 0.5                            # a point not inside any mask for this long is dropped
+DD_BUDGET_MS = 66.7                             # diag_dump: the frame period of the 15 Hz Arena camera; ms_over_budget = max(0, ms_total - budget)
+DD_CROP_EVERY = 3                               # diag_dump: .npz crops every 3rd processed frame
+DD_CROP_MARGIN = 0.2                            # crop = entry box + 20 % of its width / height on each side
+DD_COLS = ('stamp', 'idx', 'box_id', 'reason', 'region', 'n_used', 'n_in', 'n_pts_total', 'n_seeded', 'reseed', 'n_fb_rejected', 'n_depth_rejected',
+           'max_chain_age_s', 'ms_total', 'ms_over_budget')
 
 
 class MaskTrackNode:
@@ -88,6 +93,13 @@ class MaskTrackNode:
         self.sigma_floor = rospy.get_param('~sigma_floor', SIGMA_FLOOR)
         self.fixed_frame = rospy.get_param('~fixed_frame', 'odom')
         self.obs_wait = rospy.get_param('~obs_wait', 1.5)       # wall seconds to wait for the Obstacles message of a frame
+        # load shedding (2026-11-25, default off = byte-identical to before): when the worker is behind, process the NEWEST frame whose coarse message has arrived
+        # and drop the older queued frames; their Obstacles messages are published as orphans (no reading, n = 0), so the aggregator's exact-stamp join never waits for them
+        self.shed = bool(rospy.get_param('~shed', False))
+        # FastSAM pipelining (2026-11-25, default off = the former code path): a stage-1 thread runs FastSAM on the newest arrived frame as soon as the image is here
+        # (the network output does not depend on the coarse boxes, only box_prompt does), the worker takes the cached result for its stamp instead of running FastSAM itself
+        self.sam_pipeline = bool(rospy.get_param('~sam_pipeline', False))
+        self.slog = None
         rgb_topic = rospy.get_param('~image_topic', '/camera/rgb/image_raw')
         depth_topic = rospy.get_param('~depth_topic', '/camera/aligned_depth_to_color/image_raw')
         # intrinsics and depth scale: the config the replay already uses (umap_node), not hardcoded
@@ -109,6 +121,14 @@ class MaskTrackNode:
         # 2026-11-24: default 0.01 -> 0.001 (coordinator scot_paperwriting, user keep rule in paired form): the forward-backward check is the trackability test, the relative quality level only a pre-filter. Dev bag +0.0044 EPA@1s in both replay states, nothing worse; Arena ped velocity coverage 12.5 -> 53 %. See .planning/2026-11-24-kf-controlled/masktrack_impl_runs.md "Quality 0.001 arm".
         # diagnostic only (default off): track a grid-free set of corner points over the whole image with the same lift + per-stamp TF path and log their world-frame velocity
         self.diag_static = bool(rospy.get_param('~diag_static', False))
+        # diagnostic dump for the pedestrian-failure taxonomy (default off: no extra work, no files): one CSV row per entry per frame (why was there no reading) and every 3rd frame
+        # one .npz per entry (RGB crop, mask crop, seeded / tracked / FB-rejected points). Spec: .planning/2026-11-23-arena-difficulty/spec_ped_taxonomy.md "Phase 2".
+        self.diag_dump = bool(rospy.get_param('~diag_dump', False))
+        self.dd = None                          # gzip CSV of the per-entry rows; None = dump off
+        self.dd_dir = ''
+        self.dd_budget_ms = float(rospy.get_param('~diag_budget_ms', DD_BUDGET_MS))
+        self._dd_klt = None
+        self._dd_seed = {}
         log_dir = rospy.get_param('~log_dir', rospy.get_param('/kf_log/DIR', ''))
         self.log = None
         self.dlog = None
@@ -125,13 +145,30 @@ class MaskTrackNode:
             self.log.write('stamp,idx,box_id,n_pts,vx,vy,vz,var_x,var_y,var_z,mask_area,touch_l,touch_r,touch_t,touch_b,'
                            'n_in_mask,ms_fastsam,ms_klt,ms_total')
             self.log.write((',rule,n_inst,n_cand_tracks,chosen_score,differs_from_maxiou,track_id_best,dt_feedback,ms_instsel,ms_backbone' if self.instsel else '') + '\n')
+            if self.shed:
+                self.slog = gzip.open(os.path.join(log_dir, 'masktrack_shed.csv.gz'), 'wt', compresslevel=4)
+                self.slog.write('stamp,processed_stamp,queue_len\n')
             rospy.on_shutdown(self._close_log)
             if self.diag_static:
                 self.dlog = gzip.open(os.path.join(log_dir, 'masktrack_static.csv.gz'), 'wt', compresslevel=4)
                 self.dlog.write('stamp,pid,u,v,Xw,Yw,Zw,vx,vy,vz,vcx,vcy,vcz,dt,n_hist,drange\n')
 
+        if self.diag_dump:
+            dd_dir = rospy.get_param('~diag_dump_dir', '') or (os.path.join(log_dir, 'masktrack_diag') if log_dir else '')
+            if not dd_dir:
+                rospy.logerr('[masktrack] diag_dump needs ~diag_dump_dir (or /kf_log/DIR): dump stays off')
+            else:
+                os.makedirs(os.path.join(dd_dir, 'crops'), exist_ok=True)
+                self.dd_dir = dd_dir
+                self.dd = gzip.open(os.path.join(dd_dir, 'masktrack_diag.csv.gz'), 'wt', compresslevel=4)
+                self.dd.write(','.join(DD_COLS) + '\n')
+                rospy.loginfo('[masktrack] diag_dump ON -> %s (budget %.1f ms)', dd_dir, self.dd_budget_ms)
+                if not log_dir:
+                    rospy.on_shutdown(self._close_log)
         self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.model = FastSAM(ExtractorConfig.FASTSAM_WEIGHTS_PATH)
+        self.model_lock = threading.Lock()   # one FastSAM predictor object (stateful): never called from two threads at once
+        self.sam_wait = 5.0                  # wall seconds the worker waits for a stage-1 run of its own frame that is in flight (then it runs FastSAM itself)
         rospy.loginfo('[masktrack] FastSAM loaded on %s; W=%.2f n_min=%d sigma_floor=%.3f fixed_frame=%s intrinsics fx=%.2f fy=%.2f cx=%.2f cy=%.2f',
                       self.device, self.W, self.n_pub_min, self.sigma_floor, self.fixed_frame, self.fx, self.fy, self.cx, self.cy)
 
@@ -178,10 +215,12 @@ class MaskTrackNode:
         self.dprev_gray = None
 
         self.cond = threading.Condition()
+        self.sp = IS.SamPipeline(cap=4) if self.sam_pipeline else None    # before the subscribers: _frame_cb offers frames to it
         self.frames = collections.deque()      # (stamp, rgb Image msg, depth Image msg)
         self.obs = collections.deque()         # Obstacles messages in arrival order
         self.max_obs_stamp = -1.0
-        self.n_frames = self.n_obs = self.n_pub = self.n_vel = self.n_entries = self.n_orphans = 0
+        self.n_frames = self.n_obs = self.n_pub = self.n_vel = self.n_entries = self.n_orphans = self.n_shed = 0
+        self.n_sam_none = 0                    # frames on which FastSAM returned None
 
         self.pub = rospy.Publisher('/model_output/obstacles_sam', Obstacles, queue_size=50)
         self.pub_all = rospy.Publisher('/model_output/velmeas_all', Obstacles, queue_size=50) if self.dyntest else None
@@ -194,6 +233,10 @@ class MaskTrackNode:
             rospy.loginfo('[masktrack] dyntest (coarse latch): reading tracker/observed_obstacles, publishing /model_output/velmeas_all')
         if self.instsel:
             rospy.Subscriber('/rematch/track_feedback', TrackFeedbackArray, self._fb_cb, queue_size=50)
+        if self.sam_pipeline:
+            self.sam_thread = threading.Thread(target=self._sam_loop, daemon=True)
+            self.sam_thread.start()
+            rospy.loginfo('[masktrack] sam_pipeline ON: FastSAM stage 1 thread (newest frame, cache of %d results, one model lock)', self.sp.cap)
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.worker.start()
         rospy.loginfo('[masktrack] node running')
@@ -209,8 +252,25 @@ class MaskTrackNode:
                 self.dlog.close()
         except Exception:
             pass
+        try:
+            if self.dd is not None:
+                self.dd.close()
+        except Exception:
+            pass
+        try:
+            if self.slog is not None:
+                self.slog.close()
+        except Exception:
+            pass
         rospy.loginfo('[masktrack] frames=%d obstacles_msgs=%d published=%d entries=%d with_velocity=%d orphans=%d',
                       self.n_frames, self.n_obs, self.n_pub, self.n_entries, self.n_vel, self.n_orphans)
+        rospy.loginfo('[masktrack] shed=%s frames_processed=%d frames_shed=%d orphans=%d shed_fraction=%.4f', self.shed, self.n_frames, self.n_shed,
+                      self.n_orphans, self.n_shed / max(1, self.n_frames + self.n_shed))
+        rospy.loginfo('[masktrack] fastsam_none_frames=%d', self.n_sam_none)
+        if self.sp is not None:
+            sp = self.sp
+            rospy.loginfo('[masktrack] sam_pipeline stage1_runs=%d hits=%d misses=%d replaced_pending=%d skipped_stale=%d evicted_unused=%d (stage-1 runs never used by the worker: %d)',
+                          sp.n_run, sp.n_hit, sp.n_miss, sp.n_replaced, sp.n_skipped, sp.n_evicted, sp.n_run - sp.n_hit)
         if self.instsel:
             rospy.loginfo('[masktrack] instsel rules %s differs_from_maxiou=%d maxiou-check mismatches %d/%d',
                           dict(self.rule_n), self.n_diff, self.n_check_bad, self.n_check)
@@ -219,6 +279,8 @@ class MaskTrackNode:
     def _frame_cb(self, rgb, depth):
         with self.cond:
             self.frames.append((rgb.header.stamp.to_sec(), rgb, depth))
+            if self.sp is not None:
+                self.sp.offer(rgb.header.stamp.to_sec(), rgb)
             self.cond.notify_all()
 
     def _obs_cb(self, msg):
@@ -251,7 +313,18 @@ class MaskTrackNode:
                 t_wait = time.time()
                 while self.max_obs_stamp < stamp - TOL and time.time() - t_wait < self.obs_wait and not rospy.is_shutdown():
                     self.cond.wait(0.05)
+                shed_rows = []                         # (stamp of a shed frame, stamp it was skipped for, queue length)
+                if self.shed:
+                    k = IS.select_frame([f[0] for f in self.frames], self.max_obs_stamp, TOL)
+                    if k > 0:
+                        qlen = len(self.frames)
+                        dropped = [self.frames.popleft()[0] for _ in range(k)]   # frames older than the newest ready one: discarded
+                        stamp = self.frames[0][0]
+                        shed_rows = [(s_, stamp, qlen) for s_ in dropped]
+                        self.n_shed += k
                 _, rgb, depth = self.frames.popleft()
+                if self.sp is not None:
+                    self.sp.mark_done(stamp)
                 mine, orphans, keep = [], [], collections.deque()
                 for m in self.obs:
                     s = m.header.stamp.to_sec()
@@ -262,9 +335,17 @@ class MaskTrackNode:
                     else:
                         keep.append(m)
                 self.obs = keep
+            if shed_rows and self.slog is not None:
+                try:
+                    self.slog.write(''.join('%.6f,%.6f,%d\n' % r for r in shed_rows))
+                    self.slog.flush()
+                except Exception:
+                    pass
             for m in orphans:                  # message whose frame was never processed: no velocity
                 self.n_orphans += 1
                 self._publish(m, None)
+                if self.dd is not None:
+                    self._dd_skipped(m, 'skipped')
             try:
                 self._process_frame(stamp, rgb, depth, mine)
             except Exception as e:
@@ -273,20 +354,62 @@ class MaskTrackNode:
                 rospy.logerr(traceback.format_exc())
                 for m in mine:
                     self._publish(m, None)
+                    if self.dd is not None:
+                        self._dd_skipped(m, 'frame_failed')
+
+    # ---------------------------------------------------------------- FastSAM pipelining (~sam_pipeline)
+    def _run_fastsam(self, img):
+        """The one FastSAM call (full image, everything mode), serialised by the model lock; returns (res, ms)."""
+        with self.model_lock:
+            t_s = time.time()
+            res = self.model(img, device=self.device, retina_masks=True, conf=SAM_CONF, iou=SAM_IOU, imgsz=SAM_IMGSZ, verbose=False)
+            torch.cuda.synchronize()
+            return res, 1000 * (time.time() - t_s)
+
+    def _sam_loop(self):
+        """Stage 1: FastSAM on the newest arrived frame whenever idle (SamPipeline.take); the result goes to the cache keyed by the frame stamp."""
+        bridge = CvBridge()
+        while not rospy.is_shutdown():
+            with self.cond:
+                job = self.sp.take()
+                while job is None:
+                    if rospy.is_shutdown():
+                        return
+                    self.cond.wait(0.2)
+                    job = self.sp.take()
+            stamp, rgb_msg = job
+            val = None
+            try:
+                val = self._run_fastsam(bridge.imgmsg_to_cv2(rgb_msg, 'bgr8'))
+            except Exception as e:
+                rospy.logerr('[masktrack] stage-1 FastSAM on frame %.3f failed: %s', stamp, e)
+            with self.cond:
+                self.sp.finish(stamp, val)
+                self.cond.notify_all()
+
+    def _sam_claim(self, stamp):
+        """(res, ms) of the stage-1 run of this frame (waiting for it if it is in flight), or None = run FastSAM here."""
+        deadline = time.time() + self.sam_wait
+        with self.cond:
+            while True:
+                st, val = self.sp.claim(stamp)
+                if st == 'hit':
+                    return val
+                if st == 'miss':
+                    return None
+                if time.time() > deadline or rospy.is_shutdown():
+                    self.sp.n_miss += 1
+                    return None
+                self.cond.wait(0.05)
 
     # ---------------------------------------------------------------- geometry helpers
     def _lift_at(self, d, u, v):
-        """depth at subpixel (u, v): median of the valid 3x3 around the rounded pixel; camera-frame X, Y, Z or NaNs."""
-        H, W = d.shape
-        ui, vi = int(round(u)), int(round(v))
-        if ui < 1 or vi < 1 or ui >= W - 1 or vi >= H - 1:
-            return (np.nan,) * 3
-        w = d[vi - 1:vi + 2, ui - 1:ui + 2].ravel()
-        w = w[(w > ZMIN) & (w < ZMAX)]
-        if len(w) < 3:
-            return (np.nan,) * 3
-        z = float(np.median(w))
-        return ((u - self.cx) * z / self.fx, (v - self.cy) * z / self.fy, z)
+        """depth at subpixel (u, v): median of the valid 3x3 around the rounded pixel; camera-frame X, Y, Z or NaNs. (Loop reference; the node uses _lift_pts.)"""
+        return IS.lift_at(d, u, v, self.cx, self.cy, self.fx, self.fy, ZMIN, ZMAX)
+
+    def _lift_pts(self, d, uv):
+        """_lift_at for every row of uv (n, 2) at once: (n, 3) float64, NaN rows where _lift_at gives NaNs; bit-identical (instsel.lift_points)."""
+        return IS.lift_points(d, uv, self.cx, self.cy, self.fx, self.fy, ZMIN, ZMAX)
 
     def _tf(self, target, source, stamp):
         """rotation (3x3) and translation of target <- source at stamp; None on failure."""
@@ -314,6 +437,8 @@ class MaskTrackNode:
         d = self.bridge.imgmsg_to_cv2(depth_msg, 'passthrough').astype(np.float32) / self.depth_factor
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         T_fc = self._tf(self.fixed_frame, self.cam_frame, stamp)
+        if self.dd is not None:
+            self._dd_klt, self._dd_seed = None, {}
 
         # 1. KLT update of the global point set (every frame)
         t_klt0 = time.time()
@@ -324,10 +449,13 @@ class MaskTrackNode:
             fb = np.linalg.norm((p0b - p0).reshape(-1, 2), axis=1)
             p1 = p1.reshape(-1, 2)
             ok = (s1.ravel() == 1) & (s2.ravel() == 1) & (fb < FB_THRESH)
+            ok_klt = ok.copy() if self.dd is not None else None
             lifted = np.full((len(ok), 3), np.nan)
-            for i in np.where(ok)[0]:
-                lifted[i] = self._lift_at(d, p1[i, 0], p1[i, 1])
+            ii = np.where(ok)[0]
+            lifted[ii] = self._lift_pts(d, p1[ii])
             ok &= np.isfinite(lifted[:, 2])
+            if self.dd is not None:     # diag_dump: what the KLT step rejected this frame (previous / tracked pixel positions)
+                self._dd_klt = dict(p0=p0.reshape(-1, 2).copy(), p1=p1.copy(), fb_rej=~ok_klt, depth_rej=ok_klt & ~np.isfinite(lifted[:, 2]))
             if T_fc is None:
                 ok &= False                    # no fixed-frame position at this stamp: the chain would be broken
             self.pts = np.where(ok[:, None], p1, self.pts).astype(np.float32)
@@ -353,19 +481,26 @@ class MaskTrackNode:
         rows = []
         ms_sam = float('nan')
         has_masks = False
+        sam_none = False
         prm = None
         todo = [(m, [i for i in range(len(m.box_ids)) if self._usable(m, i)]) for m in obs_msgs]
         if any(len(ix) for _, ix in todo):
-            t_s = time.time()
-            res = self.model(img, device=self.device, retina_masks=True, conf=SAM_CONF, iou=SAM_IOU, imgsz=SAM_IMGSZ, verbose=False)
-            torch.cuda.synchronize()
-            ms_sam = 1000 * (time.time() - t_s)
-            has_masks = res[0].masks is not None
+            got = self._sam_claim(stamp) if self.sp is not None else None
+            if got is None:
+                got = self._run_fastsam(img)
+            res, ms_sam = got
+            # FastSAM returns None ("No object detected") on some frames. Before 2026-11-25 `res[0].masks` raised here and the worker's except path published the entries of this
+            # frame with n = 0, wrote no masktrack.csv rows and skipped the diagnostic point set; the same happens now without the exception (same messages, same rows)
+            sam_none = res is None or len(res) == 0 or res[0] is None
+            if sam_none:
+                self.n_sam_none += 1
+            has_masks = (not sam_none) and res[0].masks is not None
             prm = FastSAMPrompt(img[:, :, ::-1].copy(), res, device=self.device) if has_masks else None
         info = {}
         ms_instsel = ms_bb = float('nan')
         if self.instsel and has_masks:
             ms_instsel, ms_bb, sel_masks = self._instsel_masks(stamp, img, d, prm, todo, info)
+        d_valid = None
         for m, ix in todo:
             masks = {}
             if self.instsel and has_masks:
@@ -381,8 +516,10 @@ class MaskTrackNode:
                 raw = np.asarray(am[0]).astype(bool)
                 z0, th = float(m.meas_depth[i]), float(m.thickness[i])
                 lo, hi = z0 - th / 2 - DEPTH_MARGIN, z0 + th / 2 + DEPTH_MARGIN
-                mm = raw & (d > ZMIN) & (d < ZMAX) & (d >= lo) & (d <= hi)
-                if int(mm.sum()) >= MIN_MASK_VALID_PX:
+                if d_valid is None:
+                    d_valid = (d > ZMIN) & (d < ZMAX)          # once per frame instead of once per entry (boolean AND: order-free, same mask)
+                mm = raw & d_valid & (d >= lo) & (d <= hi)
+                if np.count_nonzero(mm) >= MIN_MASK_VALID_PX:
                     masks[i] = mm
             per_msg[id(m)] = masks
 
@@ -395,6 +532,7 @@ class MaskTrackNode:
             self._membership_and_seed(stamp, gray, d, all_masks, T_fc)
 
         # velocity per entry
+        dd_ent = {}
         for m, ix in todo:
             masks = per_msg[id(m)]
             vel = {}
@@ -402,10 +540,12 @@ class MaskTrackNode:
             for i, mm in masks.items():
                 out = self._velocity(stamp, mm, R_of) if R_of is not None else (0, None, None, 0)
                 n_used, v, Sig, n_in = out
+                if self.dd is not None:
+                    dd_ent[(id(m), i)] = (n_used, n_in, R_of is None)
                 if n_used >= self.n_pub_min:
                     vel[i] = (v, Sig, n_used)
                 H, Wd = mm.shape
-                rows.append((stamp, i, int(m.box_ids[i]), n_used, v, Sig, int(mm.sum()), bool(mm[:, 0].any()), bool(mm[:, Wd - 1].any()),
+                rows.append((stamp, i, int(m.box_ids[i]), n_used, v, Sig, int(np.count_nonzero(mm)), bool(mm[:, 0].any()), bool(mm[:, Wd - 1].any()),
                              bool(mm[0].any()), bool(mm[H - 1].any()), n_in, info.get((id(m), i))))
             per_msg[id(m)] = vel
         ms_total = 1000 * (time.time() - t_start)
@@ -424,8 +564,102 @@ class MaskTrackNode:
             self.log.flush()
         for m in obs_msgs:
             self._publish(m, per_msg.get(id(m), {}))
-        if self.diag_static:
+        if self.dd is not None:                # after publishing: the dump never delays a reading
+            try:
+                self._dd_frame(stamp, img, obs_msgs, todo, all_masks, dd_ent, has_masks, sam_none, ms_total)
+            except Exception as e:
+                rospy.logwarn_throttle(10.0, '[masktrack] diag_dump failed: %s', e)
+        if self.diag_static and not sam_none:
             self._diag_static(stamp, gray, d, T_fc)
+
+    # ---------------------------------------------------------------- diag_dump (taxonomy Phase 2): only called with self.dd not None
+    def _dd_inside(self, pts, mm=None, box=None):
+        """bool per row of pts (n, 2) float pixel positions: inside the mask mm (pixel rounding as in _membership_and_seed) or, without a mask, inside the box (x0, y0, x1, y1)."""
+        n = len(pts)
+        if n == 0:
+            return np.zeros(0, bool)
+        if mm is not None:
+            Hh, Ww = mm.shape
+            ui = np.clip(np.round(pts[:, 0]).astype(int), 0, Ww - 1)
+            vi = np.clip(np.round(pts[:, 1]).astype(int), 0, Hh - 1)
+            return (pts[:, 0] >= 0) & (pts[:, 0] < Ww) & (pts[:, 1] >= 0) & (pts[:, 1] < Hh) & mm[vi, ui]
+        x0, y0, x1, y1 = box
+        return (pts[:, 0] >= x0) & (pts[:, 0] < x1) & (pts[:, 1] >= y0) & (pts[:, 1] < y1)
+
+    def _dd_row(self, vals):
+        self.dd.write(','.join('' if v is None else ('%.6f' % v if isinstance(v, float) and k == 0 else ('%.4g' % v if isinstance(v, float) else str(v))) for k, v in enumerate(vals)) + '\n')
+
+    def _dd_skipped(self, m, reason):
+        """Entries of a coarse message whose frame was not processed (shed / failed): one row each, no measurements."""
+        try:
+            s = m.header.stamp.to_sec()
+            rows = []
+            for i in range(len(m.box_ids)):
+                rows.append((s, i, int(m.box_ids[i]), reason, '', 0, 0, len(self.pts), 0, 0, 0, 0, float('nan'), float('nan'), float('nan')))
+            for r in rows:
+                self._dd_row(r)
+            self.dd.flush()
+        except Exception:
+            pass
+
+    def _dd_frame(self, stamp, img, obs_msgs, todo, all_masks, dd_ent, has_masks, sam_none, ms_total):
+        """One CSV row per entry of the frame's messages; every DD_CROP_EVERY-th processed frame one .npz per usable entry.
+        reason: ok | few_points (n_in < n_min points inside the mask) | short_span (>= n_min inside, fewer than n_min with a chain >= 0.8 W) | no_tf | no_mask (usable
+        entry, FastSAM ran, no mask >= 500 valid px) | fastsam_none | unusable (entry not observed / no box). n_fb_rejected / n_depth_rejected: points the KLT step dropped
+        this frame (forward-backward / status; no valid depth) whose previous pixel lies in the region (mask, else box). reseed: n_in < N_MIN (re-seeding attempted)."""
+        Hh, Ww = img.shape[:2]
+        kl = self._dd_klt
+        over = max(0.0, ms_total - self.dd_budget_ms)
+        crop_now = (self.n_frames % DD_CROP_EVERY == 0)
+        for m, ix in todo:
+            for i in range(len(m.box_ids)):
+                key = (id(m), i)
+                usable = i in ix
+                mm = all_masks.get(key)
+                bx, by, bw, bh = float(m.box_x[i]), float(m.box_y[i]), float(m.box_width[i]), float(m.box_height[i])
+                mx, my = DD_CROP_MARGIN * bw, DD_CROP_MARGIN * bh
+                cx0, cy0 = max(int(np.floor(bx - mx)), 0), max(int(np.floor(by - my)), 0)
+                cx1, cy1 = min(int(np.ceil(bx + bw + mx)), Ww), min(int(np.ceil(by + bh + my)), Hh)
+                if not usable:
+                    reason, region = 'unusable', ''
+                elif sam_none:
+                    reason, region = 'fastsam_none', 'box'
+                elif mm is None:
+                    reason, region = 'no_mask', 'box'
+                else:
+                    region = 'mask'
+                    n_used, n_in, no_tf = dd_ent.get(key, (0, 0, True))
+                    reason = 'no_tf' if no_tf else ('ok' if n_used >= self.n_pub_min else ('few_points' if n_in < self.n_pub_min else 'short_span'))
+                sd = self._dd_seed.get(key)
+                n_used, n_in, _ = dd_ent.get(key, (0, 0, False))
+                n_fb = n_dep = 0
+                if usable and kl is not None:
+                    rej = self._dd_inside(kl['p0'], mm, (bx, by, bx + bw, by + bh))
+                    n_fb, n_dep = int((rej & kl['fb_rej']).sum()), int((rej & kl['depth_rej']).sum())
+                age = float('nan')
+                if mm is not None and len(self.pts):
+                    ins = np.nonzero(self._dd_inside(self.pts, mm))[0]
+                    ages = [stamp - self.hist[int(self.pid[j])][0][0] for j in ins if int(self.pid[j]) in self.hist]
+                    age = float(max(ages)) if ages else float('nan')
+                self._dd_row((stamp, i, int(m.box_ids[i]), reason, region, n_used, n_in, len(self.pts), sd['n_seeded'] if sd else 0, int(sd['reseed']) if sd else 0,
+                              n_fb, n_dep, age, ms_total, over))
+                if crop_now and usable and cx1 > cx0 and cy1 > cy0:
+                    win = np.array([cx0, cy0, cx1, cy1], float)
+                    tin = self._dd_inside(self.pts, None, win) if len(self.pts) else np.zeros(0, bool)
+                    tracked = self.pts[tin]
+                    in_mask = self._dd_inside(tracked, mm) if mm is not None else np.zeros(len(tracked), bool)
+                    if kl is not None:
+                        rin = self._dd_inside(kl['p0'], None, win)
+                        fbm, dpm = rin & kl['fb_rej'], rin & kl['depth_rej']
+                        fb_p0, fb_p1, dp_p0 = kl['p0'][fbm], kl['p1'][fbm], kl['p0'][dpm]
+                    else:
+                        fb_p0 = fb_p1 = dp_p0 = np.zeros((0, 2), np.float32)
+                    np.savez(os.path.join(self.dd_dir, 'crops', '%.6f_%d.npz' % (stamp, int(m.box_ids[i]))),
+                             stamp=stamp, box_id=int(m.box_ids[i]), box=np.array([bx, by, bw, bh]), origin=np.array([cx0, cy0]), reason=reason,
+                             rgb=img[cy0:cy1, cx0:cx1], mask=(mm[cy0:cy1, cx0:cx1] if mm is not None else np.zeros((cy1 - cy0, cx1 - cx0), bool)),
+                             seeds=(sd['seeds'] if sd and sd['seeds'] is not None else np.zeros((0, 2), np.float32)),
+                             tracked=tracked, tracked_in_mask=in_mask, fb_rej_p0=fb_p0, fb_rej_p1=fb_p1, depth_rej_p0=dp_p0)
+        self.dd.flush()
 
     # ---------------------------------------------------------------- diagnostic: velocity of tracked points on the whole image (ego-motion check)
     def _diag_static(self, stamp, gray, d, T_fc):
@@ -443,8 +677,8 @@ class MaskTrackNode:
             p1 = p1.reshape(-1, 2)
             ok = (s1.ravel() == 1) & (s2.ravel() == 1) & (fb < FB_THRESH) & ok_tf
             lifted = np.full((len(ok), 3), np.nan)
-            for i in np.where(ok)[0]:
-                lifted[i] = self._lift_at(d, p1[i, 0], p1[i, 1])
+            ii = np.where(ok)[0]
+            lifted[ii] = self._lift_pts(d, p1[ii])
             ok &= np.isfinite(lifted[:, 2])
             for i in np.where(~ok)[0]:
                 self.dhist.pop(int(self.dpid[i]), None)
@@ -482,8 +716,8 @@ class MaskTrackNode:
                 cv2.circle(m, (int(round(p[0])), int(round(p[1]))), 12, 0, -1)
             cn = cv2.goodFeaturesToTrack(gray, maxCorners=80 - len(self.dpts), qualityLevel=0.01, minDistance=12, mask=m, blockSize=5)
             if cn is not None:
-                for p in cn.reshape(-1, 2):
-                    xc = np.array(self._lift_at(d, p[0], p[1]))
+                cnp = cn.reshape(-1, 2)
+                for p, xc in zip(cnp, self._lift_pts(d, cnp)):
                     if np.isfinite(xc[2]):
                         self.dpts = np.vstack([self.dpts, p[None].astype(np.float32)])
                         self.dpid = np.append(self.dpid, self.dnext)
@@ -639,6 +873,8 @@ class MaskTrackNode:
         # re-seed: per mask, keep at least N_MIN points
         for k, mm in masks.items():
             n_in = int(inside[k].sum()) if k in inside else 0
+            if self.dd is not None:
+                self._dd_seed[k] = dict(n_in=n_in, reseed=n_in < N_MIN, n_seeded=0, seeds=None)
             if n_in >= N_MIN:
                 continue
             er = cv2.erode(mm.astype(np.uint8), np.ones((ERODE_K, ERODE_K), np.uint8), iterations=self.erode_it)
@@ -648,13 +884,15 @@ class MaskTrackNode:
             if cn is None:
                 continue
             new_p, new_x = [], []
-            for p in cn.reshape(-1, 2):
-                X = self._lift_at(d, p[0], p[1])
+            cnp = cn.reshape(-1, 2)
+            for p, X in zip(cnp, self._lift_pts(d, cnp)):
                 if np.isfinite(X[2]):
                     new_p.append(p)
-                    new_x.append(T_fc[0] @ np.array(X) + T_fc[1])
+                    new_x.append(T_fc[0] @ X + T_fc[1])
             if not new_p:
                 continue
+            if self.dd is not None:
+                self._dd_seed[k].update(n_seeded=len(new_p), seeds=np.array(new_p, np.float32))
             ids = np.arange(self.next_pid, self.next_pid + len(new_p))
             self.next_pid += len(new_p)
             self.pts = np.vstack([self.pts, np.array(new_p, np.float32)])

@@ -18,6 +18,7 @@ from cv_bridge import CvBridge
 from umap.msg import BoundingBoxes2D, BoundingBoxes3D, SegmentedImage, MultiImageFeatures, Obstacles, RematchStatistics
 
 from config_manager import ExtractorConfig
+from stampbuf import StampImageBuffer, StampStats
 from model_manager import ModelManager
 from utils import ImageProcessor, ColorGenerator
 from node_helpers import (
@@ -135,6 +136,13 @@ class ParaClipNode:
             self.dump = FeatureDump(self.model_manager, self.config.DUMP_BACKBONES, self.config.DUMP_DIR)
             rospy.loginfo("[dump] backbones %s -> %s" % (list(self.config.DUMP_BACKBONES), self.config.DUMP_DIR))
 
+        # M2 (2026-11-25): the appearance crop is taken from the image whose stamp equals the Obstacles message stamp, from a small stamp-keyed buffer
+        # (before: always the latest image, which is a later frame than the mask's whenever the pipeline is behind the camera).
+        self.image_buf = StampImageBuffer(int(rospy.get_param('~image_buffer_size', 30)))
+        self.stamp_stats = StampStats()
+        self.stamp_log_every = 100
+        rospy.on_shutdown(lambda: rospy.loginfo(self.stamp_stats.line()))
+
         # ROS interface
         self._setup_ros_interface()
         
@@ -156,8 +164,11 @@ class ParaClipNode:
         # growing latency without bound. Matches para_samnode.py fix.
         self.image_sub = rospy.Subscriber(image_topic, Image, self._handle_image_message,
                                           queue_size=1, buff_size=2**24)
+        # M2: bounded queue (rospy default is unbounded: when CLIP is slower than the coarse stage the backlog, and so the latency, grows without limit).
+        # 5 messages = 0.4 s of backlog at 12 Hz, 0.17 s at 30 Hz; rospy drops the OLDEST when full. Only reached when CLIP is slower than the message rate.
         self.obstacles_sub = rospy.Subscriber(
-            'tracker/dynamic_obstacles', Obstacles, self._process_dynamic_obstacles)
+            'tracker/dynamic_obstacles', Obstacles, self._process_dynamic_obstacles,
+            queue_size=int(rospy.get_param('~obstacle_queue_size', 5)))
         
         # Publishers
         self.obstacles_pub = rospy.Publisher(
@@ -171,6 +182,7 @@ class ParaClipNode:
         img = convert_image_message(self.bridge, image_msg)
         if img is not None:
             self.current_image = img
+            self.image_buf.put(image_msg.header.stamp.to_nsec(), img)
             rospy.logdebug("Received image message")
     
     def _process_dynamic_obstacles(self, obstacles_msg):
@@ -186,9 +198,22 @@ class ParaClipNode:
             return
         
         try:
+            # M2: image of the message's own stamp (exact), else the nearest older one (logged and counted)
+            stamp_ns = obstacles_msg.header.stamp.to_nsec()
+            image, kind, used = self.image_buf.lookup(stamp_ns)
+            _, latest_stamp = self.image_buf.latest()
+            if image is None:
+                image = self.current_image
+            self.stamp_stats.add(kind, used, latest_stamp, len(obstacles_msg.box_ids))
+            if kind != 'exact':
+                rospy.logwarn_throttle(5.0, "[M2] no image with stamp %.6f buffered, used %s image %s (buffer %d)" % (
+                    stamp_ns * 1e-9, kind, "%.6f" % (used * 1e-9) if used is not None else "latest", len(self.image_buf)))
+            if self.stamp_stats.msgs % self.stamp_log_every == 0:
+                rospy.loginfo(self.stamp_stats.line())
+
             # Extract features from all ROIs
             extracted_features, valid_rois, masks, processing_stats, binary_mask = self._extract_features_from_obstacles(
-                obstacles_msg)
+                obstacles_msg, image)
 
             # Publish all results
             self._publish_results(obstacles_msg=obstacles_msg, features=extracted_features, 
@@ -197,8 +222,10 @@ class ParaClipNode:
         except Exception as e:
             rospy.logerr(f"Obstacle processing failed: {e}")
 
-    def _extract_features_from_obstacles(self, obstacles_msg):
+    def _extract_features_from_obstacles(self, obstacles_msg, image=None):
         """Extract features from all obstacle ROIs (batch CLIP processing)"""
+        if image is None:
+            image = self.current_image
         rospy.loginfo(f"Time from last processing: {time.time() - self.current_time:.3f}s")
         self.current_time = time.time()
 
@@ -224,7 +251,7 @@ class ParaClipNode:
                 masks.append(mask)
 
                 roi = self.image_processor.extract_roi_from_mask(
-                    self.current_image, mask, self.config.FOREGROUND_ONLY)
+                    image, mask, self.config.FOREGROUND_ONLY)
 
                 if not self.image_processor.is_valid_roi(roi):
                     rospy.logdebug(f"Invalid ROI for box_id {box_id}")
@@ -267,7 +294,7 @@ class ParaClipNode:
                 valid_rois.append(roi)
                 processing_stats['processed_count'] += 1
 
-        binary_mask = np.zeros(self.current_image.shape[:2], dtype=np.uint8)
+        binary_mask = np.zeros(image.shape[:2], dtype=np.uint8)
         time_end = time.time()
         total_time = time_end - time_start
         processing_stats['total_time'] = total_time

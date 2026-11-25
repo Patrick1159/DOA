@@ -55,6 +55,17 @@
     <arg name="masktrack_fixed_frame" default="odom" />
     <!-- Shi-Tomasi seeding quality level of masktrack_node (empty = the node's default; added 2026-11-24 for the quality 0.001 arm) -->
     <arg name="masktrack_seed_quality" default="" />
+    <!-- masktrack load shedding (2026-11-25): "true" (default, the base) = process the newest frame whose coarse message has arrived and drop the older queued frames (their messages go out as no-reading orphans); "false" = process every frame in order (the behaviour before 2026-11-25) -->
+    <arg name="masktrack_shed" default="true" />
+    <!-- umap_extract visualisation (D1, 2026-11-25): "false" (default here: no RViz in this launch) = /umap/u_map, bbox_rgb_visualization and the 3D markers are not built or published;
+         "true" = published, after the box messages. The box messages are identical either way. Launches with an RViz config (umap.launch, main.launch, simulation*.launch, ...) do not set it: code default true. -->
+    <arg name="umap_visualize" default="false" />
+    <!-- masktrack diagnostic dump for the pedestrian-failure taxonomy (default off = no extra work, no files): one CSV row per entry per frame + .npz crops every 3rd frame;
+         dir empty = <kf_log dir>/masktrack_diag -->
+    <!-- masktrack FastSAM pipelining (2026-11-25): "true" (default) = a stage-1 thread runs FastSAM on the newest arrived frame as soon as the image is here, the worker uses its cached result; "false" = FastSAM runs in the worker after the coarse message (the former path). Same outputs either way. -->
+    <arg name="masktrack_sam_pipeline" default="true" />
+    <arg name="masktrack_diag_dump" default="false" />
+    <arg name="masktrack_diag_dump_dir" default="" />
 
     <param name="use_sim_time" value="true" />
 
@@ -92,6 +103,7 @@
     <param name="rematch_node/REMATCH_VIS_FRAME" value="d400_depth_optical_frame" />
 
     <node pkg="umap" type="umap_extract" name="umap_node" output="screen">
+        <param name="visualize" value="$(arg umap_visualize)" type="bool" />
         <remap from="/camera/aligned_depth_to_color/image_raw" to="$(arg aligned_depth_topic)"/>
         <remap from="/camera/color/image_raw" to="$(arg rgb_topic)" />
     </node>
@@ -119,6 +131,10 @@
         <param name="W" value="$(arg masktrack_W)" />
         <param name="fixed_frame" value="$(arg masktrack_fixed_frame)" />
         <param name="seed_quality" value="$(arg masktrack_seed_quality)" type="double" unless="$(eval arg('masktrack_seed_quality') == '')" />
+        <param name="shed" value="$(arg masktrack_shed)" type="bool" />
+        <param name="sam_pipeline" value="$(arg masktrack_sam_pipeline)" type="bool" />
+        <param name="diag_dump" value="$(arg masktrack_diag_dump)" type="bool" />
+        <param name="diag_dump_dir" value="$(arg masktrack_diag_dump_dir)" unless="$(eval arg('masktrack_diag_dump_dir') == '')" />
         <param name="instsel" value="true" if="$(eval str(arg('legacy_instsel')).lower() == 'true')" />
         <param name="appearance_backbone" value="$(arg appearance_backbone)" />
     </node>

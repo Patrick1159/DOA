@@ -36,6 +36,12 @@ umapProcess::umapProcess() {
     nh_.param("umap_node/adaptive_merge_near_ratio", params_.adaptive_merge_near_ratio, 0.25f);
     nh_.param("umap_node/adaptive_merge_far_ratio", params_.adaptive_merge_far_ratio, 0.85f);
 
+    // D1 (perf, 2026-11-25): the three visualisation outputs (u_map image, RGB-with-boxes image, 3D marker array) are built and published only if
+    // ~visualize (= umap_node/visualize) is true, and always AFTER the box messages. Code default true = the behaviour of every launch that does not set it
+    // (RViz configs); the Arena and pilot launches set false. The published box messages are identical either way.
+    nh_.param("umap_node/visualize", visualize_, true);
+    ROS_INFO("[umap] visualize = %s (u_map, bbox_rgb_visualization, 3D markers %s)", visualize_ ? "true" : "false", visualize_ ? "published after the boxes" : "OFF");
+
     nh_.param("umap_node/camera_frame", params_.camera_frame, std::string("camera_color_optical_frame"));
     nh_.param("umap_node/camera/fx", params_.fx, 525.0f);
     nh_.param("umap_node/camera/fy", params_.fy, 525.0f);
@@ -127,7 +133,13 @@ void umapProcess::syncCallback(const sensor_msgs::ImageConstPtr& depth_msg, cons
         // ROS_INFO("2D bounding boxes extracted: %zu", bounding_box_HW.size());
 
         extract_3Dbox(current_time_stamp, depth_val);
-        visualizeUmap(hist_matrix, depth_val);
+
+        // D1: visualisation after both box messages are out (never in front of them)
+        if (visualize_) {
+            publishRgbBoxVisualization(current_time_stamp);
+            visualizeUmap(hist_matrix, depth_val);
+            publishBoxMarkers();
+        }
 
     } catch (cv_bridge::Exception& e) {
         ROS_ERROR("CV Bridge error: %s", e.what());

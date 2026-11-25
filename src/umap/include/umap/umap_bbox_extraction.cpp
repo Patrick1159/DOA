@@ -250,7 +250,6 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
         return;
     }
 
-    cv::Mat visualization = current_rgb_.clone(); // For generating rgb_bbox_visualization
     // 对每个histogram中的UVbox进行处理
     for(const auto& bb_U : bounding_box_U) {
         // Find corresponding 3D vertical range
@@ -290,23 +289,12 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
                                             geom_check)) {
                 continue;
             }
-            // Draw rectangle on RGB image
             cv::Point pt1(x_start, y_up); // top-left
             cv::Point pt2(x_end, y_down); // bottom-right
-
-            cv::Scalar color = cv::Scalar(0, 255, 0);  // Green for static
-
-            cv::rectangle(visualization, pt1, pt2, color, 2); // visualization size: (480, 640)
             // 将bboxes pushback to bounding_box_HW或再创建一个成员变量存储框框 2D bounding boxes
             bounding_box_HW.push_back(cv::Rect(pt1, pt2));
         }
     } // end for loop
-
-    // Publish visualization after iterating through all bounding boxes
-    sensor_msgs::ImagePtr rgb_msg = cv_bridge::CvImage(std_msgs::Header(), "bgr8", visualization).toImageMsg();
-    rgb_msg->header.stamp = stamp;
-    rgb_bbox_pub_.publish(rgb_msg);
-    // ROS_INFO("[umap module] RGB image with bounding boxes published");
 
     // publish2DBoxes(bounding_box_HW, stamp, current_rgb_.cols, current_rgb_.rows);
     umap::BoundingBoxes2D HW_box_msg;
@@ -324,6 +312,19 @@ void umapProcess::extract_2DboxRGB(const ros::Time& stamp, const cv::Mat& depth_
     }
 
     bbox_2D_pub_.publish(HW_box_msg);
+    // D1: the RGB-with-boxes visualisation used to be drawn and published here, in front of this message; it is now publishRgbBoxVisualization(), called after the boxes.
+}
+
+/// @brief D1: RGB image with the 2D boxes of this frame (bounding_box_HW) drawn in green, published after the box messages.
+/// Same pixels as the former in-callback drawing: cv::rectangle(pt1, pt2) with Rect(pt1, pt2) = (tl, br).
+void umapProcess::publishRgbBoxVisualization(const ros::Time& stamp) {
+    std::lock_guard<std::mutex> rgb_lock(rgb_mutex_);
+    if (current_rgb_.empty()) return;
+    cv::Mat visualization = current_rgb_.clone();
+    for (const auto& r : bounding_box_HW) cv::rectangle(visualization, r.tl(), r.br(), cv::Scalar(0, 255, 0), 2);
+    sensor_msgs::ImagePtr rgb_msg = cv_bridge::CvImage(std_msgs::Header(), "bgr8", visualization).toImageMsg();
+    rgb_msg->header.stamp = stamp;
+    rgb_bbox_pub_.publish(rgb_msg);
 }
 
 void umapProcess::extract_3Dbox(const ros::Time& stamp, const cv::Mat& depth_val){
@@ -476,8 +477,10 @@ void umapProcess::extract_3Dbox(const ros::Time& stamp, const cv::Mat& depth_val
 
     bbox_3D_pub_.publish(bbox3D_msg);
     // ROS_INFO("[umap module]Published 3D bounding boxes message with %zu boxes", boxes3D.size());
+}
 
-    // Publish 3D bounding boxes for Visualization
+/// @brief D1: 3D boxes of this frame as an RViz MarkerArray (was the tail of extract_3Dbox), published after the box messages.
+void umapProcess::publishBoxMarkers() {
     visualization_msgs::MarkerArray marker_array;
 
     for (size_t i = 0; i<boxes3D.size(); i++) {
