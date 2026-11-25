@@ -107,6 +107,20 @@ class SamCache(unittest.TestCase):
         self.assertEqual(sp.claim(5.0), ('miss', None))
         self.assertIsNone(sp.take())                                 # stage 1 must not run it too
 
+    def test_follow_pending_of_worker_stamp_is_run_by_stage1(self):
+        sp = IS.SamPipeline(follow=True)
+        sp.offer(5.0, 5)
+        sp.mark_done(5.0)                                            # the worker won the race for the frame
+        self.assertEqual(sp.claim(5.0), ('wait', None))              # not withdrawn
+        self.assertEqual(sp.take(), (5.0, 5))                        # stage 1 still takes it
+        self.assertEqual(sp.claim(5.0), ('wait', None))
+        sp.finish(5.0, 'r5')
+        self.assertEqual(sp.claim(5.0), ('hit', 'r5'))
+        sp.offer(6.0, 6)
+        sp.mark_done(7.0)
+        self.assertIsNone(sp.take())                                 # an older frame is still skipped
+        self.assertEqual(sp.n_skipped, 1)
+
     def test_failed_stage1_is_a_miss(self):
         sp = IS.SamPipeline()
         sp.offer(1.0, 1)
@@ -114,6 +128,44 @@ class SamCache(unittest.TestCase):
         sp.finish(1.0, None)
         self.assertEqual(sp.claim(1.0), ('miss', None))
         self.assertEqual(sp.n_run, 0)
+
+
+class PickFrame(unittest.TestCase):
+    """segfirst worker frame choice: the consumer follows stage 1 (IS.pick_frame)."""
+
+    def test_inflight_chosen_newer_kept(self):
+        k, shed = IS.pick_frame([1.0, 2.0, 3.0, 4.0], 2.0, 0.5)
+        self.assertEqual((k, shed), (1, [0]))            # 3.0 and 4.0 stay queued
+
+    def test_inflight_is_oldest_nothing_shed(self):
+        self.assertEqual(IS.pick_frame([1.0, 2.0], 1.0, 0.0), (0, []))
+
+    def test_newest_when_idle(self):
+        self.assertEqual(IS.pick_frame([1.0, 2.0, 3.0], None, 0.0), (2, [0, 1]))
+
+    def test_single_frame(self):
+        self.assertEqual(IS.pick_frame([5.0], None, 1.0), (0, []))
+        self.assertEqual(IS.pick_frame([5.0], 5.0, 1.0), (0, []))
+
+    def test_stale_inflight_ignored(self):
+        self.assertEqual(IS.pick_frame([3.0, 4.0], 2.0, 3.5), (1, [0]))     # inflight 2.0 <= done 3.5 and not queued
+        self.assertEqual(IS.pick_frame([3.0, 4.0], 3.0, 3.0), (1, [0]))     # inflight == done: not newer
+
+    def test_inflight_not_queued(self):
+        self.assertEqual(IS.pick_frame([3.0, 4.0], 3.5, 1.0), (1, [0]))     # frame no longer in the deque -> newest
+
+    def test_sequence_never_loses_the_inflight_frame(self):
+        # stage 1 is always one frame ahead of what the worker has taken; the worker takes frames in order with no shed while it keeps up
+        sp = IS.SamPipeline()
+        q = [1.0, 2.0, 3.0]
+        sp.inflight = 1.0
+        k, shed = IS.pick_frame(q, sp.inflight, sp.done)
+        sp.mark_done(q[k])
+        del q[:k + 1]
+        self.assertEqual((k, shed, q), (0, [], [2.0, 3.0]))
+        sp.inflight = 2.0
+        k, shed = IS.pick_frame(q, sp.inflight, sp.done)
+        self.assertEqual((k, shed), (0, []))
 
 
 class Pipelined(unittest.TestCase):

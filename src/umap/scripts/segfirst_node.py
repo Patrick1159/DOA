@@ -9,14 +9,16 @@ Replaces the U-depth detector (umap_extract) and masktrack_node. Per RGB-D frame
   3. publishes /umap/2D_bounding_boxes then /umap/3D_bounding_boxes, box_ids = persistent track ids (the coarse node pairs them by id: tracker_node/EXTERNAL_IDS),
   4. caches the frame's readings under the stamp and, when the coarse node's tracker/observed_obstacles of that stamp arrives, answers with
      /model_output/velmeas_all (first) and /model_output/obstacles_sam exactly as masktrack_node does (MaskTrackNode._publish is reused).
-The worker always takes the NEWEST synced frame and drops the older ones (counted in segfirst_shed.csv.gz).
+The worker takes the frame stage 1 is computing (IS.pick_frame), else the NEWEST synced frame, drops the older ones (counted in segfirst_shed.csv.gz) and leaves newer ones queued.
 
 Parameters (relative names resolve in the node's namespace, /v11 in the Arena): umap_node/{camera, depth_factor, camera_frame, max_dist, ground_removal,
 ground_z_max, ground_frame, ground_z_offset}, tracker_node/MAX_TRACKER_AGE, kf_log/DIR; private: image_topic, depth_topic, W, fixed_frame, n_min, sigma_floor,
 erode_it, seed_quality, log_dir, mask_mode (full | latched | none: the mask image sent in BoundingBoxes3D.mask; plan 3.7 / risk R5),
 diag (default false: per-mask fate dump segfirst_diag.csv.gz + segfirst_diag_labels.bin.gz in the log dir, see segtrack.DIAG_COLS; no effect on any output),
 viz (default false: debug image of segments / tracks / points on ~viz, sensor_msgs/Image bgr8, every 2nd processed frame; see segviz.py; latched = ids of tracker/dynamic_obstacles).
-Logs under the log dir: segfirst_tracks.csv.gz, segfirst_frame.csv.gz, segfirst_shed.csv.gz (columns in segtrack.TRACK_COLS / FRAME_COLS).
+Logs under the log dir: segfirst_tracks.csv.gz, segfirst_frame.csv.gz, segfirst_shed.csv.gz (columns in segtrack.TRACK_COLS / FRAME_COLS; the last FRAME_COLS are the stall timers, logging only:
+ms_qwait callback -> worker start, ms_img / ms_tf_fixed / ms_tf_ground / ms_pre (core.pre, before the claim) / ms_claim (wait for the stage-1 FastSAM after pre; claim_hit 0 = ran inline) / ms_inline (own FastSAM) / ms_mk / ms_core / ms_pubbox / ms_pubsend / ms_lock / ms_diagq,
+ms_gap = ms_total minus the timed parts of the worker, ms_logw_prev = the previous frame's log write + flush, obs_* = the coarse-reply callback (_obs_cb) since the previous frame: calls, summed / max ms, max TF ms).
 """
 import collections
 import gzip
@@ -38,30 +40,13 @@ from sensor_msgs.msg import Image
 import instsel as IS
 import masktrack_node as MT             # FastSAM, its constants and MaskTrackNode._publish (the reply messages are built by masktrack's code)
 import segtrack as ST
+from segtrack_gpu import TorchMasks
 import segviz
 from umap.msg import BoundingBoxes2D, BoundingBoxes3D, Obstacles
 
 TOL = 5e-3                               # stamp tolerance between a frame and the coarse message of it
 CHI2_3_99 = 11.34                        # the coarse latch's threshold, only used to mirror the latch for mask_mode = latched
 CACHE_N = 64
-
-
-class TorchMasks:
-    """FastSAM masks kept on the GPU (M, H, W) bool; only the stride-4 grid, the votes of the points and the few full masks that are needed reach the CPU."""
-
-    def __init__(self, data):
-        self.m = data > 0.5
-        self.n = int(self.m.shape[0])
-
-    def grid(self):
-        return self.m[:, ST.GRID_OFF::ST.GRID, ST.GRID_OFF::ST.GRID].cpu().numpy()
-
-    def at(self, u, v):
-        dev = self.m.device
-        return self.m[:, torch.as_tensor(v, device=dev), torch.as_tensor(u, device=dev)].cpu().numpy()
-
-    def full(self, j):
-        return self.m[j].cpu().numpy()
 
 
 class SegFirstNode:
@@ -98,6 +83,9 @@ class SegFirstNode:
         self.logs = self.slog = self.dlog = None
         self.dq = queue.Queue()
         self.n_diag_lost = 0
+        self.obs_lock = threading.Lock()                    # stall timers of the coarse-reply callback (_obs_cb): [calls, sum ms, max ms, max TF ms] since the last frame row
+        self.obs_acc = [0, 0.0, 0.0, 0.0]
+        self.ms_logw_prev = float('nan')
         if log_dir:
             self.logs = ST.SegLogs(log_dir)
             if self.diag:
@@ -115,13 +103,14 @@ class SegFirstNode:
         from config_manager import ExtractorConfig
         self.model = MT.FastSAM(ExtractorConfig.FASTSAM_WEIGHTS_PATH)
         self.model_lock = threading.Lock()
+        self._warm_gpu_kernels()
         self.sam_wait = 5.0
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
         self.cond = threading.Condition()
         self.lock = threading.Lock()                        # cache of readings
-        self.sp = IS.SamPipeline(cap=4)
+        self.sp = IS.SamPipeline(cap=4, follow=True)
         self.frames = collections.deque()
         self.cache = collections.OrderedDict()              # stamp -> {tid: (v_fixed, Sigma_fixed, n)}
         self.last_mask = {}                                 # tid -> last full mask image (uint8 0/255)
@@ -142,6 +131,24 @@ class SegFirstNode:
         threading.Thread(target=self._sam_loop, daemon=True).start()
         threading.Thread(target=self._run, daemon=True).start()
         rospy.loginfo('[segfirst] node running')
+
+    def _warm_gpu_kernels(self):
+        """First use of the batched GPU ops (fp16 matmul = cuBLAS handle, sort, max-pool, nonzero) costs a few hundred ms of lazy CUDA initialisation. Pay it here, not inside the first
+        frame: a slower first frame would shed more frames at the start of a run and make runs differ by timing alone. No effect on any output."""
+        try:
+            H, W = 480, 640
+            m = torch.zeros((3, H, W), device=self.device)
+            m[0, 100:300, 100:300] = 1
+            m[1, 150:250, 150:250] = 1
+            m[2, 10:200, 400:600] = 1
+            tm = TorchMasks(m)
+            sel = (np.random.RandomState(0).rand(3, H // 4, W // 4) < 0.5)
+            tm.stat_percentiles(np.random.RandomState(1).rand(H // 4, W // 4, 3) + 1.0, ST.gravity_basis(None), sel)
+            ovl = np.tril(np.ones((3, 3), bool), -1)
+            tm.seed_regions([[0], [1, 2]], [0, 1, 2], ovl, np.ones((H, W), np.uint8), 2)
+            torch.cuda.synchronize()
+        except Exception as e:
+            rospy.logwarn('[segfirst] GPU kernel warm-up failed (harmless): %s', e)
 
     def _diag_loop(self):
         while True:
@@ -179,7 +186,7 @@ class SegFirstNode:
     # ---------------------------------------------------------------- callbacks and threads
     def _frame_cb(self, rgb, depth):
         with self.cond:
-            self.frames.append((rgb.header.stamp.to_sec(), rgb, depth))
+            self.frames.append((rgb.header.stamp.to_sec(), rgb, depth, time.time()))   # + arrival time (stall timer ms_qwait)
             while len(self.frames) > 8:                     # nobody can use more than the newest; bound memory if the worker is stuck
                 self.frames.popleft()
             self.sp.offer(rgb.header.stamp.to_sec(), rgb)
@@ -234,16 +241,19 @@ class SegFirstNode:
                 if rospy.is_shutdown():
                     return
                 qlen = len(self.frames)
-                dropped = [f[0] for f in list(self.frames)[:-1]]
-                stamp, rgb, depth = self.frames[-1]
-                self.frames.clear()
+                fl = list(self.frames)
+                k, shed = IS.pick_frame([f[0] for f in fl], self.sp.inflight, self.sp.done)   # follow stage 1: the frame it is computing, else the newest
+                dropped = [fl[i][0] for i in shed]
+                stamp, rgb, depth, t_arr = fl[k]
+                for _ in range(k + 1):                       # shed the older frames and take the chosen one; the newer ones stay queued
+                    self.frames.popleft()
                 self.n_shed += len(dropped)
                 self.sp.mark_done(stamp)
             if dropped and self.slog is not None:
                 self.slog.write(''.join('%.6f,%.6f,%d\n' % (s, stamp, qlen) for s in dropped))
                 self.slog.flush()
             try:
-                self._process(stamp, rgb, depth)
+                self._process(stamp, rgb, depth, t_arr)
             except Exception as e:
                 import traceback
                 rospy.logerr('[segfirst] frame %.3f failed: %s\n%s', stamp, e, traceback.format_exc())
@@ -262,61 +272,93 @@ class SegFirstNode:
         return Rot.from_quat([q.x, q.y, q.z, q.w]).as_matrix(), np.array([tr.x, tr.y, tr.z]), (q.x, q.y, q.z, q.w)
 
     # ---------------------------------------------------------------- one frame
-    def _process(self, stamp, rgb_msg, depth_msg):
+    def _process(self, stamp, rgb_msg, depth_msg, t_arr=None):
         t_start = time.time()
+        tm = {'ms_qwait': float('nan') if t_arr is None else 1000 * (t_start - t_arr)}
         self.n_frames += 1
         img = self.bridge.imgmsg_to_cv2(rgb_msg, 'bgr8')
         d = self.bridge.imgmsg_to_cv2(depth_msg, 'passthrough').astype(np.float32) / self.depth_factor
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         H, W = gray.shape
+        t1 = time.time()
+        tm['ms_img'] = 1000 * (t1 - t_start)
         tf_f = self._tf_full(self.fixed_frame, self.cam_frame, stamp)
+        tm['ms_tf_fixed'] = 1000 * (time.time() - t1)
+        tm['ms_tf_ground'] = 0.0
         T_fc = None if tf_f is None else (tf_f[0], tf_f[1])
         plane = None
         if self.ground_removal:
+            t1 = time.time()
             tg = self._tf_full(self.ground_frame, self.cam_frame, stamp)
+            tm['ms_tf_ground'] = 1000 * (time.time() - t1)
             if tg is None:
                 self.n_plane_fail += 1                     # the extractor skips the frame; here the masks of this frame are not ground-filtered
             else:
                 plane = ST.plane_from_tf(*tg[2], tg[1][2], self.ground_z_offset)
+        draw = self.viz and self.n_frames % 2 == 0          # debug image: every 2nd processed frame
+        self.core.want_viz = draw
+        pr = self.core.pre(stamp, gray, d, T_fc, plane)     # mask-independent part of the frame (KLT, grid, valid, seed_valid): runs while stage 1 still computes FastSAM
+        tm['ms_pre'] = pr.fr['ms_pre']
+        t1 = time.time()
         got = self._sam_claim(stamp)
+        tm['ms_claim'] = 1000 * (time.time() - t1)
+        tm['claim_hit'] = 0 if got is None else 1
+        tm['ms_inline'] = 0.0
         if got is None:
+            t1 = time.time()
             got = self._run_fastsam(img)
+            tm['ms_inline'] = 1000 * (time.time() - t1)
         res, ms_sam = got
+        t1 = time.time()
         has = res is not None and len(res) > 0 and res[0] is not None and res[0].masks is not None
         if has:
             masks = TorchMasks(res[0].masks.data)
         else:
             self.n_sam_none += 1
             masks = ST.NumpyMasks(np.zeros((0, H, W), bool))
-        draw = self.viz and self.n_frames % 2 == 0          # debug image: every 2nd processed frame
-        self.core.want_viz = draw
+        tm['ms_mk'] = 1000 * (time.time() - t1)
         conf = None
         if self.diag and has and res[0].boxes is not None:
             conf = res[0].boxes.conf.cpu().numpy()
-        out = self.core.process(stamp, gray, d, masks, T_fc, plane, conf)
+        t1 = time.time()
+        out = self.core.post(pr, masks, conf)
         t_pub = time.time()
-        self._publish_boxes(depth_msg.header.stamp, out, masks, H, W)
+        tm['ms_core'] = 1000 * (t_pub - t1)
+        tm['ms_pubbox'], tm['ms_pubsend'] = self._publish_boxes(depth_msg.header.stamp, out, masks, H, W)
         for tid, (v, S, n) in out.readings.items():
             if float(v @ np.linalg.solve(S, v)) >= CHI2_3_99:
                 self.latched.add(tid)
         self.latched.intersection_update(self.core.table.tracks)
         for tid in out.dead:
             self.last_mask.pop(tid, None)
+        t1 = time.time()
         with self.lock:
+            tm['ms_lock'] = 1000 * (time.time() - t1)             # waiting for the lock the coarse-reply callback also takes
             self.cache[stamp] = out.readings
             while len(self.cache) > CACHE_N:
                 self.cache.popitem(last=False)
         ms_pub = 1000 * (time.time() - t_pub)
         if draw and out.viz is not None:
             self._publish_viz(rgb_msg, img, out, ms_sam)
+        t1 = time.time()
         if self.dlog is not None and out.diag_job is not None:
             if self.dq.qsize() < 200:                          # the dump is computed and written by its own thread, never on the worker's critical path
                 self.dq.put((stamp, out.diag_job, frozenset(self.latched)))
             else:
                 self.n_diag_lost += 1
+        tm['ms_diagq'] = 1000 * (time.time() - t1)
+        ms_total = 1000 * (time.time() - t_start)
         if self.logs is not None:
-            self.logs.write(out, ms_sam=ms_sam, ms_pub=ms_pub, ms_total=1000 * (time.time() - t_start))
+            tm['ms_gap'] = ms_total - sum(tm[k] for k in ('ms_img', 'ms_tf_fixed', 'ms_tf_ground', 'ms_pre', 'ms_claim', 'ms_inline', 'ms_mk', 'ms_core')) - ms_pub - tm['ms_diagq']
+            tm['ms_logw_prev'] = self.ms_logw_prev
+            with self.obs_lock:
+                n_o, s_o, m_o, t_o = self.obs_acc
+                self.obs_acc = [0, 0.0, 0.0, 0.0]
+            tm.update(obs_n=n_o, obs_ms_sum=s_o, obs_ms_max=m_o, obs_tf_ms_max=t_o)
+            t1 = time.time()
+            self.logs.write(out, ms_sam=ms_sam, ms_pub=ms_pub, ms_total=ms_total, extra=tm)
             self.logs.flush()
+            self.ms_logw_prev = 1000 * (time.time() - t1)
 
     def _publish_viz(self, rgb_msg, img, out, ms_sam):
         t0 = time.time()
@@ -333,6 +375,7 @@ class SegFirstNode:
         self.dyn_ids.update(int(b) for b in msg.box_ids)    # the coarse latch never reverts: union, pruned to the live tracks at drawing time
 
     def _publish_boxes(self, stamp, out, masks, H, W):
+        t_b = time.time()
         dets = sorted(out.dets, key=lambda x: x.tid)
         b2, b3 = BoundingBoxes2D(), BoundingBoxes3D()
         for b in (b2, b3):
@@ -358,9 +401,11 @@ class SegFirstNode:
             b3.height.append(float(x.extent[1]))
             b3.thickness.append(float(x.extent[2]))
             b3.mask.append(self._mask_msg(x, masks, H, W))
+        t_s = time.time()
         self.pub2d.publish(b2)
         self.pub3d.publish(b3)
         self.n_pub += 1
+        return 1000 * (t_s - t_b), 1000 * (time.time() - t_s)      # (build the messages incl. the mask images, publish = serialisation + send)
 
     def _mask_msg(self, x, masks, H, W):
         """The kept FastSAM mask of the detection (plan 3.7): mono8 full image (0 / 255); on a maskless frame the last mask shifted by the points' 2-D displacement.
@@ -382,18 +427,33 @@ class SegFirstNode:
 
     # ---------------------------------------------------------------- reply to the coarse node
     def _obs_cb(self, msg):
+        t_cb = time.time()
+        t_tf = self._obs_cb_body(msg)
+        ms = 1000 * (time.time() - t_cb)
+        with self.obs_lock:
+            a = self.obs_acc
+            a[0] += 1
+            a[1] += ms
+            a[2] = max(a[2], ms)
+            a[3] = max(a[3], t_tf)
+
+    def _obs_cb_body(self, msg):
+        """The reply to the coarse node; returns the ms spent in its TF lookup (stall timer)."""
         stamp = msg.header.stamp.to_sec()
+        t_tf = 0.0
         with self.lock:
             key = next((s for s in reversed(self.cache) if abs(s - stamp) <= TOL), None)
             readings = self.cache.get(key)
         if readings is None:
             self.n_orphans += 1
             self._publish(msg, None)
-            return
+            return t_tf
         self.n_replies += 1
         R = None
         if readings:
+            t1 = time.time()
             tf = self._tf_full(msg.header.frame_id, self.fixed_frame, stamp)
+            t_tf = 1000 * (time.time() - t1)
             R = None if tf is None else tf[0]
         vel = {}
         if R is not None:
@@ -403,6 +463,7 @@ class SegFirstNode:
                     v, S, n = r
                     vel[i] = (R @ v, R @ S @ R.T, n)
         self._publish(msg, vel)
+        return t_tf
 
 
 def main():

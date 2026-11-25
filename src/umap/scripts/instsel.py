@@ -216,6 +216,20 @@ def lift_points(d, uv, cx, cy, fx, fy, zmin=LIFT_ZMIN, zmax=LIFT_ZMAX):
     return out
 
 
+def pick_frame(stamps, inflight, done):
+    """Which frame the segfirst worker takes when it becomes free (the consumer follows the producer). `stamps` = the queued frames' stamps in arrival order (oldest first, non-empty),
+    `inflight` = the stamp stage 1 is computing (or None), `done` = the newest stamp the worker has reached. Returns (index of the chosen frame, indices of the shed frames).
+    If stage 1 is computing a frame that is still queued and newer than `done`, take that one: its FastSAM result arrives as a cache hit and no GPU work is wasted. Otherwise take the newest
+    frame (stage 1 is idle and takes it at once). Frames older than the chosen one are shed; newer frames stay queued for the next iteration."""
+    k = len(stamps) - 1
+    if inflight is not None and inflight > done:
+        for i, s in enumerate(stamps):
+            if s == inflight:
+                k = i
+                break
+    return k, list(range(k))
+
+
 class SamPipeline:
     """Bookkeeping of the FastSAM pipelining (~sam_pipeline) of masktrack_node: no threads and no locks in here, the node calls it with its condition
     lock held.
@@ -226,11 +240,14 @@ class SamPipeline:
         'hit'  - the result is cached (returned, and removed from the cache);
         'wait' - stage 1 is running exactly this frame: the caller waits and asks again (no duplicate GPU work);
         'miss' - the caller runs FastSAM itself, as without the pipeline (a pending, not yet started offer of the same stamp is withdrawn).
+    follow=True (segfirst): the worker may mark a frame done while stage 1 has not taken it yet (both threads wake on the same offer); stage 1 then still runs it and claim() waits for it
+    instead of withdrawing it (the frame would otherwise be computed inline after pre, in series, with no overlap). Default False = masktrack_node's behaviour.
     mark_done(stamp): the worker has reached `stamp`; frames at or before it are of no use to stage 1 any more, cached results older than it are dropped.
     The cache holds the last `cap` results (insertion order)."""
 
-    def __init__(self, cap=4):
+    def __init__(self, cap=4, follow=False):
         self.cap = int(cap)
+        self.follow = bool(follow)    # segfirst worker (consumer follows the producer): a pending frame of the worker's own stamp is stage 1's to run (see take / claim)
         self.cache = collections.OrderedDict()
         self.pending = None            # (stamp, item) offered, not yet taken
         self.inflight = None           # stamp stage 1 is computing
@@ -247,7 +264,7 @@ class SamPipeline:
         p, self.pending = self.pending, None
         if p is None:
             return None
-        if p[0] <= self.done:
+        if p[0] < self.done or (p[0] == self.done and not self.follow):    # follow: the worker has reached this very frame and waits for stage 1 to run it (claim 'wait')
             self.n_skipped += 1
             return None
         self.inflight = p[0]
@@ -272,6 +289,8 @@ class SamPipeline:
         if self.inflight == stamp:
             return 'wait', None
         if self.pending is not None and self.pending[0] == stamp:
+            if self.follow:
+                return 'wait', None       # stage 1 is awake (the offer notified it) and takes it next: no inline duplicate, no lost overlap
             self.pending = None
         self.n_miss += 1
         return 'miss', None

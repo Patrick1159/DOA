@@ -553,5 +553,331 @@ class DiagDump(unittest.TestCase):
             self.assertEqual(len(b), 8 + 8 + 2 * (H // 4) * (W // 4))
 
 
+# ------------------------------------------------------------------------------------------------- speed-ups must not change a bit (2026-11-25)
+def legacy_mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane):
+    """The per-mask loop of SegFirstCore.process before the batched mask_stats (verbatim apart from the function wrapper)."""
+    import collections
+    G = ST.GRID
+    kept, kinfo, n_rg, reasons = [], {}, 0, collections.Counter()
+    dg_reason = {}
+    for j in range(mg.shape[0]):
+        sel = mg[j] & valid
+        pts = xyz[sel]
+        if len(pts) * G * G >= ST.MIN_MASK_VALID_PX:
+            n_rg += 1
+        reason, c, e = ST.keep_mask(pts, G, plane)
+        reasons[reason] += 1
+        dg_reason[j] = reason
+        if reason != 'ok':
+            continue
+        iu = np.nonzero(sel.any(axis=0))[0]
+        iv = np.nonzero(sel.any(axis=1))[0]
+        kinfo[j] = dict(sel=sel, pts=pts, centre=c, extent=e, z=float(np.median(pts[:, 2])), px=len(pts) * G * G,
+                        box=(max(ug[iu[0]] - G // 2, 0), max(vg[iv[0]] - G // 2, 0), min(ug[iu[-1]] + G // 2, Wd), min(vg[iv[-1]] + G // 2, H)))
+        kept.append(j)
+    return kept, kinfo, n_rg, dg_reason
+
+
+def legacy_seed_corners(core, masks, kept, kinfo, ks, n_in, own_pts, gray, seed_valid):
+    """The seeding of one track before the cached / boundingRect version (verbatim: per-track full masks from the source, np.nonzero box)."""
+    H, Wd = gray.shape
+    m = np.zeros((H, Wd), np.uint8)
+    for k in ks:
+        mk = masks.full(kept[k]).astype(np.uint8)
+        if core.exclusive:
+            for k2 in range(k):
+                if (kinfo[kept[k2]]['sel'] & kinfo[kept[k]]['sel']).any():
+                    mk &= 1 - masks.full(kept[k2]).astype(np.uint8)
+        m |= mk
+    m &= seed_valid
+    er = cv2.erode(m, np.ones((ST.ERODE_K, ST.ERODE_K), np.uint8), iterations=core.erode_it)
+    ys, xs = np.nonzero(er)
+    if not len(ys):
+        return None
+    pad = 8
+    y0, y1, x0, x1 = max(ys.min() - pad, 0), min(ys.max() + pad + 1, H), max(xs.min() - pad, 0), min(xs.max() + pad + 1, Wd)
+    for p in own_pts:
+        cv2.circle(er, (int(round(p[0])), int(round(p[1]))), core.min_dist, 0, -1)
+    cn = cv2.goodFeaturesToTrack(gray[y0:y1, x0:x1], maxCorners=ST.N_TARGET - n_in, qualityLevel=core.seed_quality, minDistance=core.min_dist,
+                                 mask=er[y0:y1, x0:x1], blockSize=5)
+    if cn is None:
+        return None
+    return cn.reshape(-1, 2) + np.array([x0, y0], np.float32)
+
+
+def random_frame(seed):
+    """Textured gray, depth with a few objects and holes, and a pile of overlapping masks: rectangles, nested parts, speckle, wall-sized, empty, edge-touching, 1 px."""
+    rng = np.random.RandomState(seed)
+    g = scene(seed)
+    d = np.full((H, W), 5.5, np.float32)
+    d[rng.rand(H, W) < 0.003] = 0
+    ms = []
+    for _ in range(rng.randint(3, 6)):
+        y0, x0 = rng.randint(0, 300), rng.randint(0, 450)
+        y1, x1 = y0 + rng.randint(60, 200), x0 + rng.randint(40, 180)
+        d[y0:y1, x0:x1] = rng.uniform(1.5, 6.5)
+        ms.append(rect(y0, y1, x0, x1))
+        if rng.rand() < 0.7:
+            a, b = rng.randint(y0, y1 - 20), rng.randint(x0, x1 - 20)
+            ms.append(rect(a, a + rng.randint(10, 50), b, b + rng.randint(10, 60)))
+    ms.append(rng.rand(H, W) < 0.01)
+    ms.append(np.ones((H, W), bool))
+    ms.append(np.zeros((H, W), bool))
+    ms.append(rect(0, 1, 0, 1))
+    ms.append(rect(400, 480, 560, 640))
+    return g, d, np.array([ms[i] for i in rng.permutation(len(ms))], bool)
+
+
+class IdenticalSpeedups(unittest.TestCase):
+    """Old (verbatim copies above) and new mask statistics / seeding on the same synthetic frames: exactly equal points, boxes and statistics (hard acceptance of the speed round)."""
+
+    def _setup(self, seed, with_plane):
+        g, d, ms = random_frame(seed)
+        core = mkcore(n_init=3, absorb=True)
+        plane = ST.plane_from_tf(0.05, 0.0, 0.0, 0.99, 1.1) if with_plane else None
+        xyz, ug, vg = core._grid_xyz(d, H, W)
+        with np.errstate(invalid='ignore'):
+            valid = np.isfinite(xyz[..., 2]) & (xyz[..., 2] > ST.ZMIN) & (xyz[..., 2] < core.zmax)
+            if plane is not None:
+                valid &= (xyz @ plane.up + plane.t_z) >= core.ground_z_max
+        mg = ST.NumpyMasks(ms).grid()
+        return g, d, ms, core, plane, xyz, ug, vg, valid, mg
+
+    def test_mask_stats_equal(self):
+        n_ok = 0
+        for seed in range(8):
+            for with_plane in (False, True):
+                g, d, ms, core, plane, xyz, ug, vg, valid, mg = self._setup(seed, with_plane)
+                k0, i0, n0, r0 = legacy_mask_stats(mg, valid, xyz, ug, vg, W, H, plane)
+                k1, i1, n1, r1 = ST.mask_stats(mg, valid, xyz, ug, vg, W, H, plane)
+                self.assertEqual(k0, k1)
+                self.assertEqual(n0, n1)
+                self.assertEqual([r0[j] for j in range(len(ms))], list(r1))
+                for j in k0:
+                    a, b = i0[j], i1[j]
+                    self.assertEqual(a.keys(), b.keys())
+                    for key in a:
+                        np.testing.assert_array_equal(a[key], b[key])
+                    self.assertEqual(tuple(int(v) for v in a['box']), b['box'])
+                n_ok += len(k0)
+        self.assertGreater(n_ok, 20)             # the frames do contain kept masks
+        k, i, n, r = ST.mask_stats(np.zeros((0, H // 4, W // 4), bool), np.zeros((H // 4, W // 4), bool), None, None, None, W, H, None)
+        self.assertEqual((k, i, n, r), ([], {}, 0, []))
+
+    def test_percentile_formula_equals_numpy(self):
+        """percentile_ranks + lerp_ranks on the sorted values reproduce np.percentile / np.median bit for bit (what the GPU path relies on); ties, odd and even counts."""
+        rng = np.random.RandomState(11)
+        for trial in range(400):
+            n = int(rng.randint(32, 3000)) if trial % 5 else int(rng.randint(32, 40))
+            x = rng.randn(n, 6) * rng.choice([1e-3, 1.0, 50.0])
+            if trial % 3 == 0:
+                x = np.round(x * 4) / 4                                           # many ties
+            if trial % 7 == 0:
+                x[:, 2] = 3.25                                                    # constant column
+            srt = np.sort(x, axis=0)
+            prev, nxt, gamma = ST.percentile_ranks(np.array([n]))
+            res = ST.lerp_ranks(srt[prev[0]], srt[nxt[0]], gamma[0][:, None])    # (2, 6)
+            ref = np.percentile(x, ST.EXTENT_PCT, axis=0)
+            np.testing.assert_array_equal(res, ref)
+            z = (srt[(n - 1) // 2, 2] + srt[n // 2, 2]) / 2.0
+            self.assertEqual(float(z), float(np.median(x[:, 2])))
+
+    def test_seeding_equal(self):
+        n_seeded = 0
+        for seed in range(8):
+            for with_plane in (False, True):
+                g, d, ms, core, plane, xyz, ug, vg, valid, mg = self._setup(seed, with_plane)
+                masks = ST.NumpyMasks(ms)
+                kept, kinfo, _, _ = ST.mask_stats(mg, valid, xyz, ug, vg, W, H, plane)
+                if not kept:
+                    continue
+                order, rem = ST.exclusive_partition([kinfo[j]['sel'] for j in kept], [kinfo[j]['px'] for j in kept])
+                kept = [kept[i] for i in order]
+                seed_valid = core._seed_valid(d, plane)
+                rng = np.random.RandomState(seed)
+                groups = [[k] for k in range(len(kept))] + ([[0, len(kept) - 1]] if len(kept) > 1 else [])
+                ovl = ST.segment_overlap([kinfo[j]['sel'] for j in kept])
+                regions = ST.seed_regions_cpu(masks.full, groups, kept, ovl, seed_valid, core.erode_it, H, W)      # all groups in one call, as in post()
+                for ks, region in zip(groups, regions):
+                    own = np.float32(rng.rand(rng.randint(0, 5), 2) * [W, H])
+                    n_in = len(own)
+                    a = legacy_seed_corners(core, masks, kept, kinfo, ks, n_in, own, g, seed_valid)
+                    b = core._seed_corners(region, n_in, own, g)
+                    self.assertEqual(a is None, b is None)
+                    if a is not None:
+                        self.assertEqual(a.dtype, b.dtype)
+                        np.testing.assert_array_equal(a, b)
+                        n_seeded += len(a)
+        self.assertGreater(n_seeded, 50)
+
+    def test_raw_masks_not_modified_and_overlap_matrix(self):
+        g, d, ms, core, plane, xyz, ug, vg, valid, mg = self._setup(1, False)
+        masks = ST.NumpyMasks(ms.copy())
+        kept, kinfo, _, _ = ST.mask_stats(mg, valid, xyz, ug, vg, W, H, plane)
+        sels = [kinfo[j]['sel'] for j in kept]
+        ovl = ST.segment_overlap(sels)
+        for k in range(len(kept)):
+            for k2 in range(len(kept)):
+                self.assertEqual(bool(ovl[k, k2]), k2 < k and bool((sels[k] & sels[k2]).any()))
+        ST.seed_regions_cpu(masks.full, [list(range(len(kept)))], kept, ovl, core._seed_valid(d, plane), core.erode_it, H, W)
+        np.testing.assert_array_equal(masks.m, ms)
+
+    def test_circle_on_crop_equals_circle_on_full_image(self):
+        rng = np.random.RandomState(5)
+        for _ in range(200):
+            er = (rng.rand(H, W) < 0.5).astype(np.uint8)
+            x0, y0 = rng.randint(0, W - 60), rng.randint(0, H - 60)
+            x1, y1 = x0 + rng.randint(1, 60), y0 + rng.randint(1, 60)
+            pts = np.float32(rng.rand(6, 2) * [W + 40, H + 40] - 20)               # also centres outside the crop and the image
+            r = rng.randint(1, 12)
+            full, crop = er.copy(), er[y0:y1, x0:x1].copy()
+            for p in pts:
+                cv2.circle(full, (int(round(p[0])), int(round(p[1]))), r, 0, -1)
+                cv2.circle(crop, (int(round(p[0])) - x0, int(round(p[1])) - y0), r, 0, -1)
+            np.testing.assert_array_equal(full[y0:y1, x0:x1], crop)
+
+    def test_bounding_rect_equals_nonzero(self):
+        rng = np.random.RandomState(3)
+        for _ in range(300):
+            e = np.zeros((H, W), np.uint8)
+            for _ in range(rng.randint(0, 4)):
+                y, x = rng.randint(0, H), rng.randint(0, W)
+                e[y:y + rng.randint(1, 60), x:x + rng.randint(1, 60)] = 1
+            x0, y0, w, h = cv2.boundingRect(e)
+            ys, xs = np.nonzero(e)
+            if not len(ys):
+                self.assertEqual(w * h, 0)
+            else:
+                self.assertEqual((x0, y0, x0 + w - 1, y0 + h - 1), (xs.min(), ys.min(), xs.max(), ys.max()))
+
+    def test_frame_columns_appended_only(self):
+        old = ('stamp', 'n_masks_raw', 'n_after_range_ground', 'n_after_size', 'n_tracks', 'n_det', 'n_pts', 'ms_sam', 'ms_stats', 'ms_klt', 'ms_assoc', 'ms_seed',
+               'ms_vel', 'ms_pub', 'ms_total', 'n_births', 'n_split_births', 'n_merge_masks', 'n_seeded', 'n_dead', 'ms_part', 'n_segments', 'n_nested_dropped', 'n_absorbed',
+               'n_confirmed', 'n_tentative')
+        self.assertEqual(ST.FRAME_COLS[:len(old)], old)
+        self.assertGreater(len(ST.FRAME_COLS), len(old))
+        self.assertEqual(len(set(ST.FRAME_COLS)), len(ST.FRAME_COLS))
+
+    def test_frame_log_with_timers(self):
+        import gzip
+        import tempfile
+        core = mkcore()
+        g, d, ms = random_frame(2)
+        o = core.process(100.0, g, d, ST.NumpyMasks(ms), (np.eye(3), np.zeros(3)), None)
+        extra = {k: 1.5 for k in ST.FRAME_COLS[26:]}
+        with tempfile.TemporaryDirectory() as td:
+            lg = ST.SegLogs(td)
+            lg.write(o, ms_sam=1.0, ms_pub=2.0, ms_total=3.0, extra=extra)
+            lg.write(o)                                                       # the offline driver: no timers, empty cells
+            lg.close()
+            rows = gzip.open(td + '/segfirst_frame.csv.gz', 'rt').read().strip().split('\n')
+            self.assertEqual(rows[0].split(','), list(ST.FRAME_COLS))
+            r1, r2 = [r.split(',') for r in rows[1:]]
+            self.assertEqual(len(r1), len(ST.FRAME_COLS))
+            self.assertEqual(len(r2), len(ST.FRAME_COLS))
+            i = ST.FRAME_COLS.index('ms_gap')
+            self.assertEqual((r1[i], r2[i]), ('1.5', ''))
+            self.assertEqual(r1[ST.FRAME_COLS.index('ms_total')], '3')
+
+
+# ------------------------------------------------------------------------------------------------- phase 2: pre + post equals the old process (2026-11-25)
+def _sequence(seed, n=14):
+    """A multi-frame synthetic sequence: the textured scene scrolls by 3 px per frame, objects (rects, nested, over-segmented, speckle, wall) at changing depths, a plane on most frames."""
+    rng = np.random.RandomState(seed)
+    g0 = scene(seed)
+    frames = []
+    for k in range(n):
+        g = np.roll(g0, 3 * k, axis=1)
+        d = np.full((H, W), 5.5, np.float32)
+        d[rng.rand(H, W) < 0.002] = 0
+        ms = []
+        for i in range(3 + (k % 3)):
+            y0, x0 = 60 + 90 * (i % 3), 40 + 160 * i + 3 * k
+            y1, x1 = y0 + 110 + 10 * i, x0 + 90 + 10 * (k % 4)
+            d[y0:y1, x0:x1] = 1.8 + 0.7 * i + 0.02 * k
+            ms.append(rect(y0, y1, x0, x1))
+            if i % 2 == 0:
+                ms.append(rect(y0 + 10, y0 + 60, x0 + 10, x0 + 50))                  # nested part
+            if i == 1 and k % 2:
+                ms.append(rect(y0, y1, x0 + 90, x0 + 130))                           # fragment beside it
+        ms.append(rng.rand(H, W) < 0.01)
+        if k % 4 == 3:
+            ms.append(np.ones((H, W), bool))
+        T = (np.eye(3), np.array([0.01 * k, 0.0, 0.02 * k]))
+        plane = ST.plane_from_tf(0.04, 0.0, 0.0, 0.99, 1.1) if k % 5 != 4 else None
+        frames.append((100.0 + k / 15.0, g, d, np.array([ms[i] for i in rng.permutation(len(ms))], bool), None if k == 9 else T, plane))
+    return frames
+
+
+def _same(a, b, path='out'):
+    import dataclasses
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        assert type(a).__name__ == type(b).__name__, path
+        for f in dataclasses.fields(a):
+            _same(getattr(a, f.name), getattr(b, f.name), path + '.' + f.name)
+    elif isinstance(a, dict):
+        assert a.keys() == b.keys(), (path, sorted(a.keys()), sorted(b.keys()))
+        for k in a:
+            if isinstance(k, str) and k.startswith('ms_') and path.endswith("['frame']"):
+                continue                                                            # timings differ
+            _same(a[k], b[k], '%s[%r]' % (path, k))
+    elif isinstance(a, (list, tuple)):
+        assert len(a) == len(b), (path, len(a), len(b))
+        for i, (x, y) in enumerate(zip(a, b)):
+            _same(x, y, '%s[%d]' % (path, i))
+    elif isinstance(a, np.ndarray):
+        assert a.dtype == b.dtype and a.shape == b.shape, path
+        np.testing.assert_array_equal(a, b, err_msg=path)
+    elif isinstance(a, float) and np.isnan(a):
+        assert isinstance(b, float) and np.isnan(b), path
+    elif hasattr(a, 'compute') or a is None:
+        assert (a is None) == (b is None), path
+    else:
+        assert a == b, (path, a, b)
+
+
+class PrePostEqualsProcess(unittest.TestCase):
+    """The phase-1 process() (ref_segtrack_p1, a frozen copy) against the new pre() + post() (and the new process() wrapper) on stateful multi-frame sequences, every output compared."""
+
+    def _run(self, seed, **kw):
+        import ref_segtrack_p1 as RS
+        a = RS.SegFirstCore(FX, FY, CX, CY, zmax=7.0, **kw)
+        b = ST.SegFirstCore(FX, FY, CX, CY, zmax=7.0, **kw)
+        c = ST.SegFirstCore(FX, FY, CX, CY, zmax=7.0, **kw)
+        n_dets = n_seeded = 0
+        for k, (stamp, g, d, ms, T, plane) in enumerate(_sequence(seed)):
+            a.want_viz = b.want_viz = c.want_viz = (k % 2 == 0)
+            conf = np.linspace(0.4, 0.9, len(ms)).astype(np.float32)
+            oa = a.process(stamp, g, d, RS.NumpyMasks(ms), T, plane, conf)
+            pr = b.pre(stamp, g, d, T, plane)
+            ob = b.post(pr, ST.NumpyMasks(ms), conf)
+            oc = c.process(stamp, g, d, ST.NumpyMasks(ms), T, plane, conf)
+            for o in (ob, oc):
+                _same(dict(dets=oa.dets, readings=oa.readings, rows=oa.rows, frame=oa.frame, dead=oa.dead, segs=oa.segs, absorbs=oa.absorbs, viz=oa.viz),
+                      dict(dets=o.dets, readings=o.readings, rows=o.rows, frame={k_: v for k_, v in o.frame.items() if k_ != 'ms_pre'}, dead=o.dead, segs=o.segs, absorbs=o.absorbs, viz=o.viz))
+            if oa.diag_job is not None:
+                ra, la = oa.diag_job.compute()
+                rb, lb = ob.diag_job.compute()
+                _same(ra, rb)
+                _same(la, lb)
+            _same(dict(pts=a.ps.pts, tid=a.ps.tid, pos=a.ps.pos, pc=a.ps.pc, st=a.ps.stamps), dict(pts=b.ps.pts, tid=b.ps.tid, pos=b.ps.pos, pc=b.ps.pc, st=b.ps.stamps))
+            self.assertEqual(sorted(a.table.tracks), sorted(b.table.tracks))
+            self.assertIn('ms_pre', ob.frame)
+            n_dets += len(oa.dets)
+            n_seeded += oa.frame['n_seeded']
+        self.assertGreater(n_dets, 5)
+        self.assertGreater(n_seeded, 100)
+
+    def test_n_init_3_absorb(self):
+        for seed in (0, 1, 2):
+            self._run(seed, n_init=3, absorb=True)
+
+    def test_n_init_1_no_absorb_diag(self):
+        self._run(3, n_init=1, absorb=False, diag=True)
+
+    def test_non_exclusive(self):
+        self._run(4, n_init=1, absorb=False, exclusive=False)
+
+
 if __name__ == '__main__':
     unittest.main()

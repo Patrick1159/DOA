@@ -124,6 +124,75 @@ def keep_mask(pts, stride=GRID, plane=None, min_px=MIN_MASK_VALID_PX):
     return 'ok', c, e
 
 
+_Q = np.true_divide(np.array(EXTENT_PCT), 100)      # the fractions np.percentile(…, EXTENT_PCT) works with
+
+
+def percentile_ranks(n):
+    """For counts n (nb,) >= 2: the ranks (previous, next) (nb, 2) and the weight gamma (nb, 2) that np.percentile(x, EXTENT_PCT) (method 'linear') uses on n sorted values:
+    virtual = (n - 1) * q, previous = floor(virtual), next = previous + 1, gamma = virtual - previous. Valid while virtual < n - 1 (always for q < 100 and n >= 2)."""
+    virtual = (np.asarray(n)[:, None] - 1) * _Q[None, :]
+    prev = np.floor(virtual)
+    return prev.astype(np.int64), prev.astype(np.int64) + 1, virtual - prev
+
+
+def lerp_ranks(a, b, gamma):
+    """numpy's `_lerp` (np.percentile's interpolation, the t >= 0.5 branch included) on the two ranks' values a, b and the weight t = gamma, elementwise in float64."""
+    diff_b_a = np.subtract(b, a)
+    out = np.add(a, diff_b_a * gamma)
+    np.subtract(b, diff_b_a * (1 - gamma), out=out, where=gamma >= 0.5)
+    return out
+
+
+def stat_percentiles_cpu(xyz, B, sel):
+    """The order statistics of the mask statistics per mask, exactly as the former per-mask loop: sel (nb, h, w) bool on the stride-GRID grid, xyz (h, w, 3), B the gravity basis.
+    Returns (lo, hi, glo, ghi) each (nb, 3) = the EXTENT_PCT percentiles of the points and of the points in the gravity basis (float64, np.percentile), z (nb,) = median depth."""
+    nb = sel.shape[0]
+    lo, hi, glo, ghi = (np.zeros((nb, 3)) for _ in range(4))
+    z = np.zeros(nb)
+    for i in range(nb):
+        pts = xyz[sel[i]]
+        lo[i], hi[i] = np.percentile(pts, EXTENT_PCT, axis=0)
+        glo[i], ghi[i] = np.percentile(pts @ B, EXTENT_PCT, axis=0)
+        z[i] = float(np.median(pts[:, 2]))
+    return lo, hi, glo, ghi, z
+
+
+def mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane, stat=stat_percentiles_cpu):
+    """Per raw mask: range cut, ground removal, background filters (plan 3.4) on the stride-GRID grid. mg (M, h, w) bool grid masks; valid (h, w) bool range / ground map;
+    xyz (h, w, 3) lifted grid. The pixel counts and the bounding boxes are computed for all masks at once; the order statistics (percentiles, median, in float64) come from
+    stat(xyz, B, sel (nb, h, w)) (CPU numpy, or the GPU's sort + numpy's own interpolation formula: bit-identical, test_segtrack_gpu), so every value equals the former per-mask
+    loop's bit for bit (test_segtrack MaskStatsIdentity).
+    Returns (kept raw indices ascending, kinfo {j: dict(sel, pts, centre, extent, z, px, box)}, n_rg = masks with >= MIN_MASK_VALID_PX valid pixels, reason per mask)."""
+    M = mg.shape[0]
+    reason_of = ['few_px'] * M
+    kept, kinfo = [], {}
+    if M == 0:
+        return kept, kinfo, 0, reason_of
+    sel_all = mg & valid[None]
+    cnt = sel_all.reshape(M, -1).sum(axis=1)
+    big = np.nonzero(cnt * GRID * GRID >= MIN_MASK_VALID_PX)[0]
+    if len(big):
+        B = gravity_basis(None if plane is None else plane.up)
+        lo, hi, glo, ghi, zmed = stat(xyz, B, sel_all[big])
+        for i, j in enumerate(big):
+            j = int(j)
+            if not size_ok(ghi[i] - glo[i]):
+                reason_of[j] = 'size'
+                continue
+            reason_of[j] = 'ok'
+            pts = xyz[sel_all[j]]
+            kinfo[j] = dict(sel=sel_all[j], pts=pts, centre=0.5 * (lo[i] + hi[i]), extent=np.maximum(hi[i] - lo[i], EXTENT_FLOOR), z=float(zmed[i]), px=len(pts) * GRID * GRID)
+            kept.append(j)
+    if kept:
+        sub = sel_all[kept]
+        cols, rws = sub.any(axis=1), sub.any(axis=2)         # (n, w), (n, h)
+        u0, u1 = cols.argmax(axis=1), cols.shape[1] - 1 - cols[:, ::-1].argmax(axis=1)
+        v0, v1 = rws.argmax(axis=1), rws.shape[1] - 1 - rws[:, ::-1].argmax(axis=1)
+        for i, j in enumerate(kept):
+            kinfo[j]['box'] = (max(int(ug[u0[i]]) - GRID // 2, 0), max(int(vg[v0[i]]) - GRID // 2, 0), min(int(ug[u1[i]]) + GRID // 2, Wd), min(int(vg[v1[i]]) + GRID // 2, H))
+    return kept, kinfo, len(big), reason_of
+
+
 # ------------------------------------------------------------------------------------------------- exclusive partition (plan section 12)
 def exclusive_partition(sels, areas, min_px=MIN_MASK_VALID_PX, min_frac=EXCL_MIN_FRAC, px_per_cell=GRID * GRID):
     """Turn overlapping proposals into an exclusive segmentation, outermost first (the order of overlap resolution of Kirillov et al., CVPR 2019).
@@ -374,6 +443,57 @@ def velocity_vec(stamps, pos, stamp, W=W_DEFAULT, R=None, span_frac=SPAN_FRAC, s
     return n, med, S
 
 
+SEED_PAD = 8                    # px around the eroded seeding region that the corner search sees
+
+
+def segment_overlap(sels):
+    """(K, K) bool, [k, k2] = segment k2 < k overlaps segment k on the stride-GRID grid (sels: the K segments' (h, w) bool grid masks, outermost first). Strictly lower triangular.
+    One float32 product: the counts are exact integers."""
+    K = len(sels)
+    if K == 0:
+        return np.zeros((0, 0), bool)
+    S = np.stack(sels).reshape(K, -1).astype(np.float32)
+    return np.tril((S @ S.T) > 0, -1)
+
+
+def seed_regions_cpu(full, groups, kept, ovl, seed_valid, erode_it, H, W):
+    """Seeding regions on the CPU (the reference of the GPU path). full(j): (H, W) bool / uint8 raw mask j; groups: per track the segment positions ks (in `kept`);
+    ovl: segment_overlap of the kept segments; seed_valid (H, W) uint8. A segment's exclusive mask = its raw mask minus the raw masks of the outer overlapping segments;
+    a track's region = union of its segments' exclusive masks AND seed_valid, eroded (5x5, erode_it iterations). Per group None (empty) or (x0, y0, crop uint8): the crop of the
+    eroded region to its bounding box padded by SEED_PAD."""
+    fc, ec = {}, {}
+
+    def raw(j):
+        f = fc.get(j)
+        if f is None:
+            f = fc[j] = np.asarray(full(j)).astype(np.uint8)
+        return f
+
+    def excl(k):
+        e = ec.get(k)
+        if e is None:
+            e = raw(kept[k]).copy()
+            for k2 in np.nonzero(ovl[k])[0]:
+                e &= 1 - raw(kept[int(k2)])
+            ec[k] = e
+        return e
+
+    out = []
+    for ks in groups:
+        m = np.zeros((H, W), np.uint8)
+        for k in ks:
+            m |= excl(k)
+        m &= seed_valid
+        er = cv2.erode(m, np.ones((ERODE_K, ERODE_K), np.uint8), iterations=erode_it)
+        bx, by, bw, bh = cv2.boundingRect(er)             # the box of the non-zero pixels (= min / max of np.nonzero(er))
+        if not bw:
+            out.append(None)
+            continue
+        y0, y1, x0, x1 = max(by - SEED_PAD, 0), min(by + bh + SEED_PAD, H), max(bx - SEED_PAD, 0), min(bx + bw + SEED_PAD, W)
+        out.append((x0, y0, er[y0:y1, x0:x1]))
+    return out
+
+
 # ------------------------------------------------------------------------------------------------- masks (numpy; the node has a GPU twin)
 class NumpyMasks:
     """FastSAM masks as a (M, H, W) bool array on the CPU. The node's TorchMasks has the same interface and keeps the masks on the GPU."""
@@ -390,6 +510,12 @@ class NumpyMasks:
 
     def full(self, j):
         return np.asarray(self.m[j])
+
+    stat_percentiles = staticmethod(stat_percentiles_cpu)
+
+    def seed_regions(self, groups, kept, ovl, seed_valid, erode_it):
+        H, W = self.m.shape[1:]
+        return seed_regions_cpu(self.full, groups, kept, ovl, seed_valid, erode_it, H, W)
 
 
 # ------------------------------------------------------------------------------------------------- one frame
@@ -422,6 +548,15 @@ class FrameOut:
     diag_job: object = None     # only when core.diag: DiagJob; .compute() -> (rows, labels): one dict per raw FastSAM mask (DIAG_COLS) = the fate of every mask, and
                                 # (smallest-covering raw index + 1, largest-covering raw index + 1) uint8 label maps on the stride-4 grid (0 = no mask). Link-1 diagnosis, 2026-11-25
     viz: dict = None       # only when core.want_viz was set for this frame (segviz.draw_viz input): exclusive segment grids with their track ids, points, dropped points, track states
+
+
+class Pre:
+    """What SegFirstCore.pre() hands to post(): the frame's inputs and the mask-independent results."""
+    __slots__ = ('t0', 'stamp', 'gray', 'd', 'T_fc', 'plane', 'H', 'Wd', 'fr', 'vz_fail', 'xyz', 'ug', 'vg', 'dg', 'valid', 'seed_valid')
+
+    def __init__(self, *a):
+        for k, v in zip(self.__slots__, a):
+            setattr(self, k, v)
 
 
 class SegFirstCore:
@@ -463,16 +598,16 @@ class SegFirstCore:
                 own[sel] = inm[rows][:, sel].any(axis=0)
         return own
 
-    # ---- the frame
-    def process(self, stamp, gray, d, masks, T_fc, plane, conf=None):
-        """gray (H, W) uint8; d (H, W) float32 metres (0 / NaN invalid); masks: NumpyMasks-like; T_fc = (R, t) fixed <- camera at stamp or None;
-        plane: Plane (camera frame) or None; conf: (M,) FastSAM confidences, only logged when self.diag. Returns FrameOut."""
+    # ---- the frame: pre (everything that does not need the FastSAM masks) + post (the rest). The node runs pre while stage 1 still computes the masks.
+    def pre(self, stamp, gray, d, T_fc, plane):
+        """Mask-independent part of a frame: step 1 (KLT of the labelled points, forward-backward check, lift, advance / keep / trim: the only state it changes is
+        the point set and prev_gray), the stride-4 xyz grid and range / ground `valid` map of step 2, and the full-resolution seed_valid map of step 7.
+        gray (H, W) uint8; d (H, W) float32 metres; T_fc = (R, t) fixed <- camera at stamp or None; plane: Plane or None. Returns a Pre for post()."""
         t0 = time.time()
         H, Wd = gray.shape
-        ps, table = self.ps, self.table
-        rows, dets = [], []
-        fr = dict(stamp=stamp, n_masks_raw=masks.n)
-        vz_fail, vz_sel = None, None
+        ps = self.ps
+        fr = dict(stamp=stamp)
+        vz_fail = None
 
         # 1. KLT of the labelled points (masktrack_node.py:443-475), tid carried along
         t_k = time.time()
@@ -503,8 +638,7 @@ class SegFirstCore:
         self.prev_gray = gray
         fr['ms_klt'] = 1000 * (time.time() - t_k)
 
-        # 2. mask statistics on the stride-4 grid: range cut, ground removal, background filters
-        t_s = time.time()
+        # 2 (mask-independent half): the lifted stride-4 grid and the range / ground map
         xyz, ug, vg = self._grid_xyz(d, H, Wd)
         dg = xyz[..., 2]
         with np.errstate(invalid='ignore'):
@@ -512,25 +646,30 @@ class SegFirstCore:
         if plane is not None:
             with np.errstate(invalid='ignore'):
                 valid &= (xyz @ plane.up + plane.t_z) >= self.ground_z_max
+        seed_valid = self._seed_valid(d, plane)            # step 7's region, full resolution
+        fr['ms_pre'] = 1000 * (time.time() - t0)
+        return Pre(t0, stamp, gray, d, T_fc, plane, H, Wd, fr, vz_fail, xyz, ug, vg, dg, valid, seed_valid)
+
+    def process(self, stamp, gray, d, masks, T_fc, plane, conf=None):
+        """pre() then post() in one call (offline driver, tests)."""
+        return self.post(self.pre(stamp, gray, d, T_fc, plane), masks, conf)
+
+    def post(self, pr, masks, conf=None):
+        """The rest of a frame, from the masks on. pr: the Pre of this frame's pre(); masks: NumpyMasks-like; conf: (M,) FastSAM confidences, only logged when self.diag.
+        Returns FrameOut."""
+        t0 = pr.t0
+        stamp, gray, d, T_fc, plane, H, Wd = pr.stamp, pr.gray, pr.d, pr.T_fc, pr.plane, pr.H, pr.Wd
+        xyz, ug, vg, dg, valid = pr.xyz, pr.ug, pr.vg, pr.dg, pr.valid
+        ps, table = self.ps, self.table
+        rows, dets = [], []
+        fr = pr.fr
+        fr['n_masks_raw'] = masks.n
+        vz_fail, vz_sel = pr.vz_fail, None
+
+        # 2. mask statistics on the stride-4 grid: range cut, ground removal, background filters
+        t_s = time.time()
         mg = masks.grid() if masks.n else np.zeros((0,) + dg.shape, bool)
-        kept, kinfo, n_rg, reasons = [], {}, 0, collections.Counter()
-        dg_reason = {}
-        for j in range(masks.n):
-            sel = mg[j] & valid
-            pts = xyz[sel]
-            if len(pts) * GRID * GRID >= MIN_MASK_VALID_PX:
-                n_rg += 1
-            reason, c, e = keep_mask(pts, GRID, plane)
-            reasons[reason] += 1
-            if self.diag:
-                dg_reason[j] = reason
-            if reason != 'ok':
-                continue
-            iu = np.nonzero(sel.any(axis=0))[0]
-            iv = np.nonzero(sel.any(axis=1))[0]
-            kinfo[j] = dict(sel=sel, pts=pts, centre=c, extent=e, z=float(np.median(pts[:, 2])), px=len(pts) * GRID * GRID,
-                            box=(max(ug[iu[0]] - GRID // 2, 0), max(vg[iv[0]] - GRID // 2, 0), min(ug[iu[-1]] + GRID // 2, Wd), min(vg[iv[-1]] + GRID // 2, H)))
-            kept.append(j)
+        kept, kinfo, n_rg, dg_reason = mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane, getattr(masks, 'stat_percentiles', stat_percentiles_cpu))
         fr.update(n_after_range_ground=n_rg, n_after_size=len(kept))
         fr['ms_stats'] = 1000 * (time.time() - t_s)
 
@@ -689,36 +828,17 @@ class SegFirstCore:
         # 7. seeding (per track, on the bounding-box crop of its eroded mask: the same corners masktrack's per-mask call gives, at the cost of the crop)
         t_sd = time.time()
         n_seed = 0
-        seed_valid = None
         seed_state = {t: (int(((ps.tid == t) & own).sum()), ps.pts[(ps.tid == t) & own].copy()) for t in tmasks} if P else {t: (0, np.zeros((0, 2), np.float32)) for t in tmasks}
-        for t, ks in tmasks.items():
+        need = [t for t in tmasks if seed_state[t][0] < N_MIN]
+        regions = {}
+        if need:                                         # all tracks' seeding regions in one call (the GPU masks do it in one batch), then the per-track corners
+            ovl = segment_overlap([kinfo[j]['sel'] for j in kept]) if self.exclusive else np.zeros((len(kept), len(kept)), bool)
+            regions = dict(zip(need, masks.seed_regions([tmasks[t] for t in need], kept, ovl, pr.seed_valid, self.erode_it)))
+        for t in need:
             n_in, own_pts = seed_state[t]
-            if n_in >= N_MIN:
+            cnp = self._seed_corners(regions[t], n_in, own_pts, gray)
+            if cnp is None:
                 continue
-            m = np.zeros((H, Wd), np.uint8)
-            for k in ks:
-                mk = masks.full(kept[k]).astype(np.uint8)
-                if self.exclusive:                       # exclusive segment: minus the outer segments that overlap it
-                    for k2 in range(k):                  # `kept` is in outermost-first order
-                        if (kinfo[kept[k2]]['sel'] & kinfo[kept[k]]['sel']).any():
-                            mk &= 1 - masks.full(kept[k2]).astype(np.uint8)
-                m |= mk
-            if seed_valid is None:
-                seed_valid = self._seed_valid(d, plane)
-            m &= seed_valid
-            er = cv2.erode(m, np.ones((ERODE_K, ERODE_K), np.uint8), iterations=self.erode_it)
-            ys, xs = np.nonzero(er)
-            if not len(ys):
-                continue
-            pad = 8
-            y0, y1, x0, x1 = max(ys.min() - pad, 0), min(ys.max() + pad + 1, H), max(xs.min() - pad, 0), min(xs.max() + pad + 1, Wd)
-            for p in own_pts:
-                cv2.circle(er, (int(round(p[0])), int(round(p[1]))), self.min_dist, 0, -1)
-            cn = cv2.goodFeaturesToTrack(gray[y0:y1, x0:x1], maxCorners=N_TARGET - n_in, qualityLevel=self.seed_quality, minDistance=self.min_dist,
-                                         mask=er[y0:y1, x0:x1], blockSize=5)
-            if cn is None:
-                continue
-            cnp = cn.reshape(-1, 2) + np.array([x0, y0], np.float32)
             X = IS.lift_points(d, cnp, self.cx, self.cy, self.fx, self.fy, ZMIN, self.zmax)
             good = np.isfinite(X[:, 2])
             if not good.any() or T_fc is None:
@@ -803,6 +923,21 @@ class SegFirstCore:
                           v_top=int(A.v_top[k]), v_second=int(A.v_second[k]))
         return DiagJob(dict(stamp=stamp, M=M, mg=mg, valid=valid, xyz=xyz, dg=dg, plane=plane, T_fc=T_fc, conf=conf, reason=dg_reason, nested=dg_nested, seg=seg,
                             allin=allin, inimg=inimg, zmax=self.zmax, ug=ug, vg=vg, Wd=Wd, H=H))
+
+    def _seed_corners(self, region, n_in, own_pts, gray):
+        """Corner pixels (n, 2) to seed a track with: good-features-to-track on the bounding-box crop (`region` = (x0, y0, crop) from masks.seed_regions: the crop of the
+        eroded, seed-valid union of the track's exclusive segment masks, 8 px padded; None when empty), away from the track's existing points own_pts (n_in of them).
+        None when there is no mask pixel or no corner."""
+        if region is None:
+            return None
+        x0, y0, er = region
+        for p in own_pts:
+            cv2.circle(er, (int(round(p[0])) - x0, int(round(p[1])) - y0), self.min_dist, 0, -1)    # er is the crop: the circle in crop coordinates
+        cn = cv2.goodFeaturesToTrack(gray[y0:y0 + er.shape[0], x0:x0 + er.shape[1]], maxCorners=N_TARGET - n_in, qualityLevel=self.seed_quality,
+                                     minDistance=self.min_dist, mask=er, blockSize=5)
+        if cn is None:
+            return None
+        return cn.reshape(-1, 2) + np.array([x0, y0], np.float32)
 
     def _seed_valid(self, d, plane):
         """uint8 image: valid depth in range and not ground, full resolution (seeding region)."""
@@ -902,7 +1037,13 @@ class DiagJob:
 # ------------------------------------------------------------------------------------------------- logs (shared by the node and the offline driver)
 TRACK_COLS = ('stamp', 'tid', 'event', 'has_mask', 'mask_px', 'n_pts', 'n_in_mask', 'v_top', 'v_second', 'centre_src', 'x', 'y', 'z', 'w', 'h', 't', 'n_used', 'T')
 FRAME_COLS = ('stamp', 'n_masks_raw', 'n_after_range_ground', 'n_after_size', 'n_tracks', 'n_det', 'n_pts', 'ms_sam', 'ms_stats', 'ms_klt', 'ms_assoc', 'ms_seed',
-              'ms_vel', 'ms_pub', 'ms_total', 'n_births', 'n_split_births', 'n_merge_masks', 'n_seeded', 'n_dead', 'ms_part', 'n_segments', 'n_nested_dropped', 'n_absorbed', 'n_confirmed', 'n_tentative')
+              'ms_vel', 'ms_pub', 'ms_total', 'n_births', 'n_split_births', 'n_merge_masks', 'n_seeded', 'n_dead', 'ms_part', 'n_segments', 'n_nested_dropped', 'n_absorbed', 'n_confirmed', 'n_tentative',
+              # stall timers (2026-11-25, logging only; appended, set by segfirst_node, empty in the offline driver): see the segfirst_node docstring
+              'ms_qwait', 'ms_img', 'ms_tf_fixed', 'ms_tf_ground', 'ms_claim', 'ms_inline', 'ms_mk', 'ms_core', 'ms_pubbox', 'ms_pubsend', 'ms_lock', 'ms_diagq', 'ms_gap',
+              'ms_logw_prev', 'obs_n', 'obs_ms_sum', 'obs_ms_max', 'obs_tf_ms_max',
+              # phase 2 (overlap): ms_pre = SegFirstCore.pre (KLT + grid + valid + seed_valid, run while FastSAM computes; ms_klt is part of it, ms_stats is no longer),
+              # claim_hit = 1 when the stage-1 result was claimed (0 = FastSAM ran inline; ms_claim is then the wait after pre, ms_inline the own FastSAM)
+              'ms_pre', 'claim_hit')
 ABSORB_COLS = ('stamp', 'tid', 'x', 'y', 'z', 'mask_px')
 
 
@@ -964,7 +1105,7 @@ class SegLogs:
             return '%.5g' % v
         return str(v)
 
-    def write(self, out, ms_sam=float('nan'), ms_pub=float('nan'), ms_total=None):
+    def write(self, out, ms_sam=float('nan'), ms_pub=float('nan'), ms_total=None, extra=None):
         for r in out.rows:
             self.tr.write(','.join(self._f(k, r.get(k)) for k in TRACK_COLS) + '\n')
         for a in (out.absorbs or ()):
@@ -973,6 +1114,8 @@ class SegLogs:
         f['ms_sam'], f['ms_pub'] = ms_sam, ms_pub
         if ms_total is not None:
             f['ms_total'] = ms_total
+        if extra:
+            f.update(extra)
         self.fr.write(','.join(self._f(k, f.get(k)) for k in FRAME_COLS) + '\n')
 
     def flush(self):
