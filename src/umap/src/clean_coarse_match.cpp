@@ -3,6 +3,7 @@
 
 #include <umap/coarse_match.h>
 #include <umap/legacy_flags.h>
+#include <umap/box2d_align.h>
 #include <geometry_msgs/PointStamped.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
@@ -39,6 +40,7 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
     nh_.param("tracker_node/EXPANSION_RATE", params_.EXPANSION_RATE, 0.3); // per second dimension expansion rate for dynamic trackers
     nh_.param("tracker_node/CANDIDATE_VELOCITY_THRESHOLD", params_.CANDIDATE_VELOCITY_THRESHOLD, 0.2); // candidate early-publish |v| threshold
     nh_.param("tracker_node/MIN_OBSTACLE_Z", params_.MIN_OBSTACLE_Z, 0.1); // ground filter: drop detections with output-frame z below this
+    nh_.param("tracker_node/EXTERNAL_IDS", params_.EXTERNAL_IDS, false); // segmentation-first front end: pair detections to trackers by box id (external_ids.h)
 
     // Visualization param
     nh_.param("tracker_node/COARSE_VIS_FRAME", params_.COARSE_VIS_FRAME, std::string("camera_color_optical_frame"));
@@ -62,6 +64,15 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
     nh_.param("kf/GRAVITY_FRAME", params_.KF_GRAVITY_FRAME, std::string("odom"));
     grav_ = umap::GravityRotation("Coarse tracker", params_.COARSE_OUTPUT_FRAME, params_.KF_GRAVITY_FRAME);
 
+    // switch B v2, stage-2 confirmation: the latch needs confirm_m passes among the last confirm_n valid readings of a track (default 1 of 1 = first pass latches)
+    nh_.param("dyntest/confirm_m", confirm_m_, 1);
+    nh_.param("dyntest/confirm_n", confirm_n_, 1);
+    if (confirm_m_ < 1 || confirm_n_ < confirm_m_)
+        throw std::runtime_error("[Coarse tracker] dyntest/confirm_m / confirm_n must satisfy 1 <= m <= n, got m=" + std::to_string(confirm_m_) +
+                                 " n=" + std::to_string(confirm_n_));
+    // v1 fusion: the latch also needs v1's motion cues (tracker.isDynamic of isDynamicTracker: speed band, mean displacement, sustained speed, consecutive-status rule)
+    nh_.param("dyntest/fuse_v1", fuse_v1_, false);
+
     // K6 logs
     nh_.param("kf_log/DIR", params_.KF_LOG_DIR, std::string(""));
     if (!params_.KF_LOG_DIR.empty()) {
@@ -73,16 +84,19 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
         log_tracks_.open(params_.KF_LOG_DIR, "coarse_tracks.csv.gz",
                          std::string("stamp,track_id,box_idx,x,y,z,vx,vy,vz,speed,is_dynamic,matched,dyn_inst,born,P00,P11,P22,P33,P34,P35,P44,P45,P55") +
                              (umap::legacy::flags().dyntestCoarse() ? ",isDynamic_v1,latched,latch_stamp,T_trigger" : ""));
+        // pass_count (passes among the track's last N valid readings) is appended only under M > 1 or N > 1, so a 1/1 file is unchanged
         if (umap::legacy::flags().dyntestCoarse())
-            log_latch_.open(params_.KF_LOG_DIR, "coarse_latch.csv.gz", "stamp,box_id,track_id,n,T,pass,late,newly_latched,mapped,latest_coarse_stamp,latch_state_before");
+            log_latch_.open(params_.KF_LOG_DIR, "coarse_latch.csv.gz",
+                            std::string("stamp,box_id,track_id,n,T,pass,late,newly_latched,mapped,latest_coarse_stamp,latch_state_before") +
+                                ((confirm_m_ > 1 || confirm_n_ > 1) ? ",pass_count" : "") + (fuse_v1_ ? ",v1_dyn" : ""));
     }
     // switch B v2 (legacy/dyntest, stage coarse): observed-track topic out, readings in. Topic names are relative / absolute exactly as the other topics
     // of this node (the Arena launch remaps the absolute one into the /v11 namespace).
     if (umap::legacy::flags().dyntestCoarse()) {
         observed_pub_ = nh_.advertise<umap::Obstacles>("tracker/observed_obstacles", 10);
         velmeas_sub_ = nh_.subscribe("/model_output/velmeas_all", 50, &trackerNode::velmeasCallback, this);
-        ROS_INFO("[Coarse tracker] legacy/dyntest stage coarse: significance test T > %.4f with latch L1; publishing tracker/observed_obstacles, "
-                 "subscribed to /model_output/velmeas_all", umap::dyntest::kChi2_3_99);
+        ROS_INFO("[Coarse tracker] legacy/dyntest stage coarse: significance test T > %.4f with latch L1 (confirm %d of last %d valid readings, fuse_v1 %d); publishing tracker/observed_obstacles, "
+                 "subscribed to /model_output/velmeas_all", umap::dyntest::kChi2_3_99, confirm_m_, confirm_n_, fuse_v1_ ? 1 : 0);
     }
     ROS_INFO("[Tracker] Node initialized (kf q_xy=%.3f q_z=%.3f gravity_frame='%s' output_frame='%s', R: a_d=%.3f b_d=%.3f a_l=%.3f b_l=%.3f, outlier gate chi2=%.2f, kf_log='%s')",
              params_.KF_Q_XY, params_.KF_Q_Z, params_.KF_GRAVITY_FRAME.c_str(), params_.COARSE_OUTPUT_FRAME.c_str(),
@@ -188,14 +202,12 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     {
         umap::BoundingBoxes2D b2d_kept;
         b2d_kept.header = curr_boxes2D_raw_.header;
-        for (size_t k : kept_indices) {
-            if (k < curr_boxes2D_raw_.x.size()) {
-                b2d_kept.x.push_back(curr_boxes2D_raw_.x[k]);
-                b2d_kept.y.push_back(curr_boxes2D_raw_.y[k]);
-                b2d_kept.width.push_back(curr_boxes2D_raw_.width[k]);
-                b2d_kept.height.push_back(curr_boxes2D_raw_.height[k]);
-            }
-        }
+        // One entry per kept detection in each array (box2d_align.h): the 2-D message can be the previous frame's, or empty, when the 3-D message is
+        // handled first. A missing entry is 0; indexing an empty array was a null reference (SIGSEGV).
+        b2d_kept.x = umap::box2d::pickKept(curr_boxes2D_raw_.x, kept_indices);
+        b2d_kept.y = umap::box2d::pickKept(curr_boxes2D_raw_.y, kept_indices);
+        b2d_kept.width = umap::box2d::pickKept(curr_boxes2D_raw_.width, kept_indices);
+        b2d_kept.height = umap::box2d::pickKept(curr_boxes2D_raw_.height, kept_indices);
         curr_boxes2D_raw_ = b2d_kept;
     }
 
@@ -245,6 +257,10 @@ void trackerNode::velmeasCallback(const umap::Obstacles& msg) {
         ROS_WARN_THROTTLE(5.0, "[Coarse tracker] velmeas_all frame '%s' differs from the coarse output frame '%s': T is rotation invariant and is used, but no init_vel is stored",
                           msg.header.frame_id.c_str(), params_.COARSE_OUTPUT_FRAME.c_str());
     const bool late = stamp_tracks_.isLate(stamp);
+    const bool confirm_on = confirm_m_ > 1 || confirm_n_ > 1;
+    // row formats: the default (1/1, fuse_v1 off) is the original 11-column format
+    const std::string fmt_unmapped = std::string("%.6f,%u,%d,%zu,nan,0,%d,0,0,%.6f,-1") + (confirm_on ? ",-1" : "") + (fuse_v1_ ? ",-1" : "") + "\n";
+    const std::string fmt_mapped = std::string("%.6f,%u,%d,%zu,%.6g,%d,%d,%d,1,%.6f,%d") + (confirm_on ? ",%d" : "") + (fuse_v1_ ? ",%d" : "") + "\n";
     for (size_t i = 0; i < msg.box_ids.size(); ++i) {
         const size_t n = i < msg.meas_vel_n.size() ? msg.meas_vel_n[i] : 0;
         if (n == 0 || msg.meas_vel.size() < 3 * (i + 1) || msg.meas_vel_cov.size() < 9 * (i + 1)) continue;   // no reading for this entry
@@ -256,7 +272,8 @@ void trackerNode::velmeasCallback(const umap::Obstacles& msg) {
                 if (t.track_id == track_id) { tr = &t; break; }
         if (!tr) {   // the frame's record was pruned, the box was not published at that stamp, or the track has been removed since
             ++n_unmapped_;
-            log_latch_.row("%.6f,%u,%d,%zu,nan,0,%d,0,0,%.6f,-1\n", stamp, msg.box_ids[i], track_id, n, late ? 1 : 0, latest_coarse_stamp_);
+            log_latch_.row(fmt_unmapped.c_str(), stamp, msg.box_ids[i], track_id, n,
+                           late ? 1 : 0, latest_coarse_stamp_);
             continue;
         }
         Eigen::Vector3d v(msg.meas_vel[3 * i], msg.meas_vel[3 * i + 1], msg.meas_vel[3 * i + 2]);
@@ -264,13 +281,16 @@ void trackerNode::velmeasCallback(const umap::Obstacles& msg) {
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c) S(r, c) = msg.meas_vel_cov[9 * i + 3 * r + c];
         const int before = tr->latched ? 1 : 0;
-        const auto o = umap::latch::applyReading(*tr, v, S, stamp, frame_ok);
+        // v1 status = tracker.isDynamic: set by isDynamicTracker() in matchAndUpdate at every coarse frame, so it is already computed when the reading arrives
+        const int v1_dyn = tr->isDynamic ? 1 : 0;
+        const auto o = umap::latch::applyReading(*tr, v, S, stamp, frame_ok, umap::dyntest::kChi2_3_99, confirm_m_, confirm_n_, !fuse_v1_ || v1_dyn);
         if (!o.tested) continue;
         if (o.pass) ++n_pass_;
         if (late) ++n_late_;
         if (o.newly_latched) { ++n_latched_; if (late) ++n_late_latched_; }
-        log_latch_.row("%.6f,%u,%d,%zu,%.6g,%d,%d,%d,1,%.6f,%d\n", stamp, msg.box_ids[i], track_id, n, o.T, o.pass ? 1 : 0, late ? 1 : 0,
-                       o.newly_latched ? 1 : 0, latest_coarse_stamp_, before);
+        // appended columns, in order: pass_count (under M > 1 or N > 1), v1_dyn (under fuse_v1); extra arguments are ignored by a shorter format
+        log_latch_.row(fmt_mapped.c_str(), stamp, msg.box_ids[i], track_id, n,
+                       o.T, o.pass ? 1 : 0, late ? 1 : 0, o.newly_latched ? 1 : 0, latest_coarse_stamp_, before, confirm_on ? o.pass_count : v1_dyn, v1_dyn);
     }
     log_latch_.flush();
 }

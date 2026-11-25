@@ -7,6 +7,7 @@
 #include <umap/KalmanFilter.h>
 #include <umap/legacy_flags.h>
 #include <Eigen/Dense>
+#include <deque>
 #include <limits>
 #include <string>
 #include <vector>
@@ -157,6 +158,9 @@ public:
     Eigen::Vector3d trig_v = Eigen::Vector3d::Zero();
     Eigen::Matrix3d trig_cov = Eigen::Matrix3d::Zero();
     bool trig_init_ok = false;   // trig_v / trig_cov are expressed in the output frame and may be sent as init_vel
+    // Stage-2 M-of-N confirmation (dyntest/confirm_m, confirm_n; coarse_latch.h): pass (1) / fail (0) of the last N valid readings, oldest first. Invalid
+    // readings are not stored. Unused beyond the latch decision; with M = N = 1 it holds at most the last outcome and changes nothing.
+    std::deque<char> conf_hist;
     int birth_vel_src = 0;       // fine stage: 0 = born with KF default velocity (0, P_vv = 1), 1 = born with init_vel
     double dyn_T_last = std::numeric_limits<double>::quiet_NaN(); // T = v' Sigma^-1 v of the last test (NaN: never tested)
 };

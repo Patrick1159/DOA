@@ -51,6 +51,20 @@
          mocap pose z 0.70); (2) a TF for the frame of the aligned depth image (d400_color_optical_frame), published below, identical to the depth optical frame. -->
     <arg name="legacy_udepth_thresh" default="true" />
     <arg name="udepth_ground_z_offset" default="" />
+    <!-- Front end (segmentation-first prototype, 2026-11-25): "udepth" (default) = umap_extract (U-depth boxes) + coarse IoU association + masktrack_node, as shipped;
+         "segfirst" = segfirst_node.py (FastSAM masks of everything, point-vote track ids, publishes the two box topics with box_ids = its track id and answers
+         tracker/observed_obstacles with the velocity readings) INSTEAD of umap_extract and masktrack_node, and tracker_node/EXTERNAL_IDS true (the coarse node pairs detections by id). -->
+    <arg name="frontend" default="udepth" />
+    <!-- Stage-2 confirmation of the coarse latch (M passes among the last N valid readings; empty = the node default 1 / 1 = latch at the first pass) and the v1 motion-cue fusion ("true" = the latch also needs v1's isDynamic; empty = off). Empty adds no parameter. -->
+    <arg name="dyntest_confirm_m" default="" />
+    <arg name="dyntest_confirm_n" default="" />
+    <arg name="dyntest_fuse_v1" default="" />
+    <!-- segfirst_node only: the mask image sent in BoundingBoxes3D.mask (full | latched | none). -->
+    <arg name="segfirst_mask_mode" default="full" />
+    <!-- segfirst_node only: "true" publishes the debug image (segments, track ids, tracked points) on ~viz (/v11/segfirst_node/viz in the Arena), every 2nd processed frame; default false = no extra work. -->
+    <arg name="segfirst_viz" default="false" />
+    <!-- segfirst_node only: "true" dumps the per-mask fate (segfirst_diag.csv.gz, segfirst_diag_labels.bin.gz in kf_log/DIR); default false = no extra work, outputs unchanged. -->
+    <arg name="segfirst_diag" default="false" />
     <arg name="masktrack_W" default="0.3" />
     <arg name="masktrack_fixed_frame" default="odom" />
     <!-- Shi-Tomasi seeding quality level of masktrack_node (empty = the node's default; added 2026-11-24 for the quality 0.001 arm) -->
@@ -84,11 +98,15 @@
     <param name="legacy/dyntest" value="$(arg legacy_dyntest)" type="bool" unless="$(eval arg('legacy_dyntest') == '')" />
     <param name="dyntest/rule" value="$(arg dyntest_rule)" type="string" unless="$(eval arg('dyntest_rule') == '')" />
     <param name="dyntest/stage" value="$(arg dyntest_stage)" type="string" unless="$(eval arg('dyntest_stage') == '')" />
+    <param name="dyntest/confirm_m" value="$(arg dyntest_confirm_m)" type="int" unless="$(eval arg('dyntest_confirm_m') == '')" />
+    <param name="dyntest/confirm_n" value="$(arg dyntest_confirm_n)" type="int" unless="$(eval arg('dyntest_confirm_n') == '')" />
+    <param name="dyntest/fuse_v1" value="$(arg dyntest_fuse_v1)" type="bool" unless="$(eval arg('dyntest_fuse_v1') == '')" />
     <param name="legacy/merge" value="$(arg legacy_merge)" type="bool" unless="$(eval arg('legacy_merge') == '')" />
     <param name="legacy/udepth_thresh" value="$(arg legacy_udepth_thresh)" type="bool" unless="$(eval arg('legacy_udepth_thresh') == '')" />
     <param name="umap_node/ground_z_offset" value="$(arg udepth_ground_z_offset)" type="double" unless="$(eval arg('udepth_ground_z_offset') == '')" />
 
     <param name="kf_log/DIR" value="$(arg kf_log_dir)" />
+    <param name="tracker_node/EXTERNAL_IDS" value="true" type="bool" if="$(eval arg('frontend') == 'segfirst')" />
     <param name="rematch/APPEARANCE_CALIB_FILE" value="$(arg appearance_calib_file)" />
     <param name="rematch/USE_APPEARANCE" value="$(arg use_appearance)" />
 
@@ -102,7 +120,7 @@
     <param name="tracker_node/COARSE_VIS_FRAME" value="d400_depth_optical_frame" />
     <param name="rematch_node/REMATCH_VIS_FRAME" value="d400_depth_optical_frame" />
 
-    <node pkg="umap" type="umap_extract" name="umap_node" output="screen">
+    <node pkg="umap" type="umap_extract" name="umap_node" output="screen" if="$(eval arg('frontend') == 'udepth')">
         <param name="visualize" value="$(arg umap_visualize)" type="bool" />
         <remap from="/camera/aligned_depth_to_color/image_raw" to="$(arg aligned_depth_topic)"/>
         <remap from="/camera/color/image_raw" to="$(arg rgb_topic)" />
@@ -125,7 +143,7 @@
         <param name="velmeas" value="true" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')" />
     </node>
     <!-- Switch 1: tracked-point velocity measurement; publishes /model_output/obstacles_sam (the SAM slot of the aggregate path) -->
-    <node pkg="umap" type="masktrack_node.py" name="masktrack_node" output="screen" if="$(eval str(arg('legacy_velmeas')).lower() == 'true')">
+    <node pkg="umap" type="masktrack_node.py" name="masktrack_node" output="screen" if="$(eval str(arg('legacy_velmeas')).lower() == 'true' and arg('frontend') == 'udepth')">
         <param name="image_topic" value="$(arg rgb_topic)" />
         <param name="depth_topic" value="$(arg aligned_depth_topic)" />
         <param name="W" value="$(arg masktrack_W)" />
@@ -137,6 +155,17 @@
         <param name="diag_dump_dir" value="$(arg masktrack_diag_dump_dir)" unless="$(eval arg('masktrack_diag_dump_dir') == '')" />
         <param name="instsel" value="true" if="$(eval str(arg('legacy_instsel')).lower() == 'true')" />
         <param name="appearance_backbone" value="$(arg appearance_backbone)" />
+    </node>
+    <!-- Segmentation-first front end: replaces umap_extract and masktrack_node. Reads umap_node/* and tracker_node/MAX_TRACKER_AGE with relative names (root namespace here). -->
+    <node pkg="umap" type="segfirst_node.py" name="segfirst_node" output="screen" if="$(eval arg('frontend') == 'segfirst')">
+        <param name="image_topic" value="$(arg rgb_topic)" />
+        <param name="depth_topic" value="$(arg aligned_depth_topic)" />
+        <param name="W" value="$(arg masktrack_W)" />
+        <param name="fixed_frame" value="$(arg masktrack_fixed_frame)" />
+        <param name="mask_mode" value="$(arg segfirst_mask_mode)" />
+            <param name="viz" value="$(arg segfirst_viz)" type="bool" />
+            <param name="diag" value="$(arg segfirst_diag)" type="bool" />
+        <param name="seed_quality" value="$(arg masktrack_seed_quality)" type="double" unless="$(eval arg('masktrack_seed_quality') == '')" />
     </node>
     <node pkg="umap" type="statistics.py" name="tracker_statistics" output="screen"/>
 

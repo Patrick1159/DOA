@@ -46,6 +46,8 @@ private:
     umap::latch::StampTrackMap stamp_tracks_;   // (stamp, box id) -> coarse track id of the published frames
     umap::GzCsv log_latch_;                     // coarse_latch.csv.gz: one row per received reading
     double latest_coarse_stamp_ = -1.0;
+    bool fuse_v1_ = false;                      // dyntest/fuse_v1: the latch also needs v1's motion cues (tracker.isDynamic) to agree
+    int confirm_m_ = 1, confirm_n_ = 1;         // dyntest/confirm_m, confirm_n: stage-2 M-of-N confirmation of the latch (1 / 1 = latch at the first passing reading)
     long n_readings_ = 0, n_pass_ = 0, n_late_ = 0, n_late_latched_ = 0, n_latched_ = 0, n_unmapped_ = 0;
     /// /model_output/velmeas_all callback: apply every reading with n > 0 to its coarse track (latch L1)
     void velmeasCallback(const umap::Obstacles& msg);

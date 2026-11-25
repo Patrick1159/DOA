@@ -6,6 +6,7 @@
 #include <umap/utils.h>
 #include <munkres/munkres.h>
 #include <umap/outlier_gate.h>
+#include <umap/external_ids.h>
 
 /// @brief Check if the tracker is dynamic.
 /// @param tracker: ObstacleTracker object
@@ -329,39 +330,67 @@ void trackerNode::matchAndUpdate(const std::vector<Eigen::Vector3d>& measurement
     id_mapping_.clear();
     std::set<int> born_ids; // tracker ids created in this frame (K6 log)
 
+    // Segmentation-first front end (tracker_node/EXTERNAL_IDS): the detector's persistent track id of each kept detection (BoundingBoxes3D.box_ids).
+    // Detections are paired to trackers by this id (umap::extids::pairsById) and births take it as the tracker id. Flag false: nothing below changes.
+    const bool ext_ids = params_.EXTERNAL_IDS;
+    std::vector<int> det_ids;
+    if (ext_ids) {
+        for (size_t j = 0; j < measurements.size(); ++j) {
+            const size_t k = (j < curr_kept_indices_.size()) ? curr_kept_indices_[j] : j;
+            det_ids.push_back(k < curr_boxes3D_raw_.box_ids.size() ? static_cast<int>(curr_boxes3D_raw_.box_ids[k]) : -1 - static_cast<int>(j));  // a missing id gets a unique negative one
+        }
+    }
+
     ROS_DEBUG_NAMED("Coarse tracker", "[Tracker] Processing - Measurements: %zu, BBox sizes: %zu", measurements.size(), bbox_sizes.size());
 
     // If no trackers exist yet, initialize them
     if (trackers_.empty()) {
-        for (size_t i = 0; i < measurements.size(); i++) {
+        // detections that birth a tracker: all of them, in order (flag off); with external ids the first occurrence of each id
+        std::vector<int> first_births;
+        if (ext_ids) first_births = umap::extids::pairsById({}, det_ids).unmatched;
+        else for (size_t i = 0; i < measurements.size(); i++) first_births.push_back(static_cast<int>(i));
+        for (const int i_birth : first_births) {
+            const size_t i = static_cast<size_t>(i_birth);
+            const int new_id = ext_ids ? det_ids[i] : nextAvailableTrackerId;   // external id, or the running counter
             onboardDetector::ObstacleTracker new_tracker(params_.KF_Q_XY, params_.KF_Q_Z, grav_.G());
             std::string uuid = umap::generate_uuid(); // TODO: to finish for uuid
-            new_tracker.init(measurements[i], bbox_sizes[i], current_time, nextAvailableTrackerId, uuid, curr_R_[i]);
-            ROS_INFO("[Coarse tracker] Initializing first tracker with ID: %d and UUID: %s", nextAvailableTrackerId, uuid.c_str());
+            new_tracker.init(measurements[i], bbox_sizes[i], current_time, new_id, uuid, curr_R_[i]);
+            ROS_INFO("[Coarse tracker] Initializing first tracker with ID: %d and UUID: %s", new_id, uuid.c_str());
 
             ROS_DEBUG_NAMED("Coarse tracker", "[MATCH & UPDATE DEBUG] Initializing new tracker with values:");
             ROS_DEBUG_NAMED("Coarse tracker", "Measurement: [%.3f, %.3f, %.3f]", measurements[i].x(), measurements[i].y(), measurements[i].z());
             ROS_DEBUG_NAMED("Coarse tracker", "Bounding Box Size: [%.3f, %.3f, %.3f]", bbox_sizes[i].x(), bbox_sizes[i].y(), bbox_sizes[i].z());
             ROS_DEBUG_NAMED("Coarse tracker", "Current Time: %.3f", current_time);
-            ROS_DEBUG_NAMED("Coarse tracker", "Tracker ID: %d", nextAvailableTrackerId);
+            ROS_DEBUG_NAMED("Coarse tracker", "Tracker ID: %d", new_id);
             trackers_.push_back(new_tracker);
             
             // Add to mapping
-            id_mapping_[nextAvailableTrackerId] = i; // tracker_id vs measurement idx
-            born_ids.insert(nextAvailableTrackerId);
-            ROS_DEBUG_NAMED("Coarse tracker", "This tracker id is : %d ", nextAvailableTrackerId);
-            nextAvailableTrackerId++;
+            id_mapping_[new_id] = i; // tracker_id vs measurement idx
+            born_ids.insert(new_id);
+            ROS_DEBUG_NAMED("Coarse tracker", "This tracker id is : %d ", new_id);
+            if (!ext_ids) nextAvailableTrackerId++;
         }
         logCoarseTracks(current_time, born_ids);
         return;
     }
 
-    // Calculate cost matrix
-    Eigen::MatrixXd cost_matrix = getCost_matrix(trackers_, measurements, bbox_sizes, 
-        params_.DYNAMIC_IOU_THRESHOLD, params_.DYNAMIC_DIST_THRESHOLD, params_.iou_weight, params_.dist_weight);
+    // (tracker idx, detection idx) pairs. External ids: paired by id, no cost matrix and no Munkres. Otherwise the shipped IoU + distance association.
+    std::vector<std::pair<int, int>> matched_pairs;
+    std::vector<int> ext_unmatched;   // external ids: detections whose id no tracker holds (births)
+    if (ext_ids) {
+        std::vector<int> track_ids;
+        for (const auto& tr : trackers_) track_ids.push_back(tr.track_id);
+        const auto idp = umap::extids::pairsById(track_ids, det_ids);
+        matched_pairs = idp.pairs;
+        ext_unmatched = idp.unmatched;
+    } else {
+        // Calculate cost matrix
+        Eigen::MatrixXd cost_matrix = getCost_matrix(trackers_, measurements, bbox_sizes, 
+            params_.DYNAMIC_IOU_THRESHOLD, params_.DYNAMIC_DIST_THRESHOLD, params_.iou_weight, params_.dist_weight);
 
-    // Perform data association
-    auto matched_pairs = association(cost_matrix); // 这个matched_pairs是trackers_的索引与measurements的索引的对应关系
+        // Perform data association
+        matched_pairs = association(cost_matrix); // 这个matched_pairs是trackers_的索引与measurements的索引的对应关系
+    }
     // Output matched pairs
     ROS_INFO("[Coarse tracker] Matched Pairs:");
     for (const auto& match : matched_pairs) {
@@ -427,33 +456,34 @@ void trackerNode::matchAndUpdate(const std::vector<Eigen::Vector3d>& measurement
     }
 
     // Handle unmatched detections
-    std::vector<int> unmatched = umap::match_utils::findUnmatchedDetections(matched_pairs, measurements.size());
+    std::vector<int> unmatched = ext_ids ? ext_unmatched : umap::match_utils::findUnmatchedDetections(matched_pairs, measurements.size());
     for (int idx : unmatched) {
+        const int new_id = ext_ids ? det_ids[idx] : nextAvailableTrackerId;   // external id, or the running counter
         onboardDetector::ObstacleTracker new_tracker(params_.KF_Q_XY, params_.KF_Q_Z, grav_.G());
         std::string uuid = umap::generate_uuid();
-        new_tracker.init(measurements[idx], bbox_sizes[idx], current_time, nextAvailableTrackerId, uuid, curr_R_[idx]);
+        new_tracker.init(measurements[idx], bbox_sizes[idx], current_time, new_id, uuid, curr_R_[idx]);
         trackers_.push_back(new_tracker);
         
         // Add new mapping
-        id_mapping_[nextAvailableTrackerId] = idx;
-        born_ids.insert(nextAvailableTrackerId);
+        id_mapping_[new_id] = idx;
+        born_ids.insert(new_id);
         ROS_INFO_STREAM("[Coarse tracker]" << "Creating new tracker for unmatched detection " << idx 
-            << " with tracker id: " << nextAvailableTrackerId);
+            << " with tracker id: " << new_id);
 
         // Initialize last observed caches for the new tracker
         if (idx < curr_masks_.size()) {
-            last_mask_by_tracker_[nextAvailableTrackerId] = curr_masks_[idx];
+            last_mask_by_tracker_[new_id] = curr_masks_[idx];
         }
         if (idx < curr_boxes2D_raw_.x.size()) {
-            last_box2d_by_tracker_[nextAvailableTrackerId] = {
+            last_box2d_by_tracker_[new_id] = {
                 curr_boxes2D_raw_.x[idx],
                 curr_boxes2D_raw_.y[idx],
                 curr_boxes2D_raw_.width[idx],
                 curr_boxes2D_raw_.height[idx]
             };
         }
-        last_size3d_by_tracker_[nextAvailableTrackerId] = bbox_sizes[idx];
-        nextAvailableTrackerId++;
+        last_size3d_by_tracker_[new_id] = bbox_sizes[idx];
+        if (!ext_ids) nextAvailableTrackerId++;
     }
 
     // Update dynamic status for every tracker exactly once per frame, and

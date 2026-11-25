@@ -72,6 +72,10 @@ struct trackerParams{
     // `odom` in the standard ROS convention).
     double MIN_OBSTACLE_Z = 0.1; // meters
 
+    // Segmentation-first front end: true = detections carry a persistent track id in BoundingBoxes3D.box_ids and are paired to trackers by id
+    // (include/umap/external_ids.h); IoU + Munkres is not run. false = the shipped association.
+    bool EXTERNAL_IDS = false;
+
     // v1.1 Kalman filter: process noise (continuous white-noise acceleration,
     // m^2/s^3) and the depth-dependent measurement model of the U-box centroid.
     // In the camera optical frame R = diag(s_l(z)^2, s_l(z)^2, s_d(z)^2),

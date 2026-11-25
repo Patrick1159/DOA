@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <vector>
@@ -61,20 +62,36 @@ struct Outcome {
     double T = std::numeric_limits<double>::quiet_NaN();
     bool pass = false;           // T > threshold
     bool newly_latched = false;  // this reading switched the track from undecided to latched
+    int pass_count = 0;          // passes among the last N valid readings of the track, this reading included (M-of-N confirmation; 0 if not tested)
+    bool v1_blocked = false;     // the reading passed stage 1 and completed the M-of-N window, but the v1 fusion (v1_ok = false) withheld the latch
 };
 
-/// One reading applied to a coarse track. Latch L1: a passing reading sets tr.latched (and stores the reading) if the track is not yet latched;
-/// a failing reading, or a reading on an already latched track, never changes the state. An invalid reading is not a test. `init_ok` = the reading
-/// is expressed in the frame the fine stage uses (it may then be sent as init_vel).
+/// One reading applied to a coarse track. Stage 1 is the test itself (pass = T > threshold). Stage 2 (M-of-N confirmation, Blackman & Popoli 1999 track
+/// confirmation): the pass / fail outcomes of the track's last `confirm_n` valid readings are kept in tr.conf_hist, and the track latches (tr.latched,
+/// stores the reading) on the reading that brings the number of passes in that window to at least `confirm_m`; that reading is by construction the
+/// M-th pass of the window, a passing one, and is the one stored as trig_v / trig_cov / T_trigger (init_vel semantics unchanged). A latched track
+/// never reverts and its stored reading is never overwritten. An invalid reading is not a test and is not stored. With confirm_m = confirm_n = 1 this
+/// is the single-reading latch L1: the first passing reading latches. `init_ok` = the reading is expressed in the frame the fine stage uses (it may
+/// then be sent as init_vel). confirm_m / confirm_n are clamped to 1 <= m <= n.
+/// v1 fusion (dyntest/fuse_v1): `v1_ok` is the track's v1 motion-cue status (ObstacleTracker::isDynamic, computed by isDynamicTracker at the last coarse frame,
+/// i.e. before this reading is applied). The latch needs it in addition to the pass and the M-of-N condition: AND semantics. The conf_hist window still
+/// records the stage-1 outcome only, so a track whose window is complete latches on the first later passing reading at which v1_ok is true. The default
+/// v1_ok = true leaves every result unchanged.
 inline Outcome applyReading(onboardDetector::ObstacleTracker& tr, const Eigen::Vector3d& v, const Eigen::Matrix3d& Sigma, double stamp, bool init_ok = true,
-                            double threshold = dyntest::kChi2_3_99) {
+                            double threshold = dyntest::kChi2_3_99, int confirm_m = 1, int confirm_n = 1, bool v1_ok = true) {
     Outcome o;
     double T = 0.0;
     if (!dyntest::significance(v, Sigma, T)) return o;
     o.tested = true;
     o.T = T;
     o.pass = T > threshold;
-    if (o.pass && !tr.latched) {
+    const size_t n = static_cast<size_t>(std::max(1, confirm_n));
+    const int m = std::min(std::max(1, confirm_m), static_cast<int>(n));
+    tr.conf_hist.push_back(o.pass ? 1 : 0);
+    while (tr.conf_hist.size() > n) tr.conf_hist.pop_front();
+    o.pass_count = static_cast<int>(std::count(tr.conf_hist.begin(), tr.conf_hist.end(), static_cast<char>(1)));
+    if (o.pass && !tr.latched && o.pass_count >= m && !v1_ok) o.v1_blocked = true;
+    if (o.pass && !tr.latched && o.pass_count >= m && v1_ok) {
         tr.latched = true;
         tr.latch_stamp = stamp;
         tr.T_trigger = T;

@@ -1,5 +1,6 @@
 #include <limits>
 #include <umap/coarse_match.h>
+#include <umap/box2d_align.h>
 
 /// @brief Publish visualization information, including 3D cubes, text markers, and dynamic obstacle information (Obstacles message type).
 void trackerNode::publishVisualization() {
@@ -341,10 +342,10 @@ void trackerNode::publishVisualization() {
             obstacles_msg.height.push_back(curr_sizes_[measurement_id][1]);
             obstacles_msg.thickness.push_back(curr_sizes_[measurement_id][2]);
             obstacles_msg.mask.push_back(curr_masks_[measurement_id]); // Add mask to obstacles_msg
-            obstacles_msg.box_x.push_back(curr_boxes2D_raw_.x[measurement_id]); // x
-            obstacles_msg.box_y.push_back(curr_boxes2D_raw_.y[measurement_id]); // y
-            obstacles_msg.box_width.push_back(curr_boxes2D_raw_.width[measurement_id]); // width
-            obstacles_msg.box_height.push_back(curr_boxes2D_raw_.height[measurement_id]); // height
+            obstacles_msg.box_x.push_back(umap::box2d::at0(curr_boxes2D_raw_.x, measurement_id)); // x
+            obstacles_msg.box_y.push_back(umap::box2d::at0(curr_boxes2D_raw_.y, measurement_id)); // y
+            obstacles_msg.box_width.push_back(umap::box2d::at0(curr_boxes2D_raw_.width, measurement_id)); // width
+            obstacles_msg.box_height.push_back(umap::box2d::at0(curr_boxes2D_raw_.height, measurement_id)); // height
 
             // Set observed field - true for matched trackers (they have current measurements)
             obstacles_msg.observed.push_back(true);
@@ -480,10 +481,10 @@ void trackerNode::publishVisualization() {
             obstacles_msg.height.push_back(curr_sizes_[measurement_id][1]);
             obstacles_msg.thickness.push_back(curr_sizes_[measurement_id][2]);
             obstacles_msg.mask.push_back(curr_masks_[measurement_id]);
-            obstacles_msg.box_x.push_back(curr_boxes2D_raw_.x[measurement_id]);
-            obstacles_msg.box_y.push_back(curr_boxes2D_raw_.y[measurement_id]);
-            obstacles_msg.box_width.push_back(curr_boxes2D_raw_.width[measurement_id]);
-            obstacles_msg.box_height.push_back(curr_boxes2D_raw_.height[measurement_id]);
+            obstacles_msg.box_x.push_back(umap::box2d::at0(curr_boxes2D_raw_.x, measurement_id));
+            obstacles_msg.box_y.push_back(umap::box2d::at0(curr_boxes2D_raw_.y, measurement_id));
+            obstacles_msg.box_width.push_back(umap::box2d::at0(curr_boxes2D_raw_.width, measurement_id));
+            obstacles_msg.box_height.push_back(umap::box2d::at0(curr_boxes2D_raw_.height, measurement_id));
             obstacles_msg.observed.push_back(true);
             pushMeas(measurement_id);
             obstacles_msg.confidence.push_back(0.5f);  // candidate
