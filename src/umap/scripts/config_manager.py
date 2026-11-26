@@ -24,6 +24,8 @@ class ExtractorConfig:
     # Optional feature dump (private params ~dump_backbones / ~dump_dir of para_clipnode.py). Empty = off, behaviour unchanged.
     DUMP_BACKBONES = ()
     DUMP_DIR = ""
+    # Crop fed to the DINO / ResNet backbone (private param ~crop_mode of para_clipnode.py, see crop_ops.py): bbox (shipped, default) | maskfill_letterbox
+    CROP_MODE = "bbox"
     
     # Processing parameters
     FOREGROUND_ONLY = False

@@ -41,6 +41,13 @@ class ImageProcessor:
             rospy.logerr(f"ROI extraction failed: {e}")
             return np.zeros((0, 0, 3), dtype=image.dtype)
     
+    def extract_crop(self, image, mask, crop_mode="bbox"):
+        """Backbone input crop for crop_mode (see crop_ops.py). bbox = extract_roi_from_mask(..., remove_background=False)."""
+        if crop_mode == "bbox":
+            return self.extract_roi_from_mask(image, mask, False)
+        from crop_ops import make_crop
+        return make_crop(image, mask, crop_mode)
+
     def is_valid_roi(self, roi):
         """Check if ROI meets minimum size requirements"""
         if roi.size == 0:

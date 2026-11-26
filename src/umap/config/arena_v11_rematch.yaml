@@ -1,0 +1,111 @@
+# Re-match arm (2026-11-26, plan .planning/2026-11-26-rematch/plan.md §2): arena_v11_geo.yaml (geometry-only ordinary association) + the rematch parameter block below.
+# Ordinary association stays geometric, so this arm differs from geo only by the re-match mechanism (+ launch arg crop_mode:=maskfill_letterbox for the clip node).
+# Resulting rosparam names (relative to the /v11 namespace): tracker_node/rematch/{enable,T_lost,v_max,margin,probation_s} and
+# rematch_node/rematch/{enable,T_lost,v_max,margin,q_xy,ema_alpha,border_px,image_w,image_h} (+ app_calib_file from the launch).
+# LLR1 (2026-11-27): the cos threshold is replaced by the LLR score "same identity vs new identity" (plan.md, LLR1 design).
+# image_w / image_h = 640 x 480, the Arena scot_disc RGB-D camera (see the umap_node.camera comment below: 640x480, fx = fy = 337.2, cx 320.5, cy 240.5).
+# Geometry-only variant of arena_v11.yaml (base + switch 1): the same two values as rosbag_v11_base_geo.yaml, v1's appearance similarity off in the
+# fine stage (cost = SIMILARITY_WEIGHT*(1-cos) + ... and the hard gate cos > SIMILARITY_THRESHOLD). Nothing else differs from arena_v11.yaml.
+# SCOT front end for the Arena closed-loop harness = base + switch 1 (tracked-point velocity), 2026-11-24.
+# Mirrors rosbag_v11_base_vel.yaml (v1 cost and parameters, all legacy/* true except dataflow false, legacy/velmeas on, legacy/instsel off).
+# Differences to rosbag_v11_base_vel.yaml (camera- or sim-specific only; table in .planning/2026-11-23-arena-difficulty/arena_v11_vel_report.md):
+#   umap_node: depth in metres (depth_factor 1, max_dist 7, hist_size 175 = 0.04 m/bin, as arena_perception.yaml), the Arena scot_disc RGB-D camera
+#     (640x480, fx = fy = 337.2, frame scot_disc/rgbd_camera_optical_frame), threshold_line 2.0 and min_length_line 18 (the values of the earlier
+#     Arena config / simulation.yaml, min_length_line rescaled by fx), the merge pixel parameters of the base rescaled by fx 337.2 / 605.3 = 0.557
+#     (rows by fy, same ratio), px / py added (umapProcess reads them).
+#   tracker_node / rematch_node: output and visualisation frame odom (the harness bridge and the MIN_OBSTACLE_Z ground filter need z up, floor z = 0);
+#     the rosbag launch forces the optical frame instead. v1 R = 0.1 I and Q = 0.01 I (legacy R, Q) do not depend on the frame.
+#   legacy/nanbox false (the NaN-box filter on): the sim depth has NaN / inf, see the comment at the flag.
+#   Accepted as a bug fix by coordinator scot_paperwriting, 2026-11-24 (on the dev bag the NaN-box filter drops 0 boxes, so the two bases are equivalent there).
+# The previous Arena config (v1.1 KF + LLR association, no legacy flags) is arena_v11_llr_old.yaml. Geometry-only variant: arena_v11_geo.yaml.
+umap_node:
+  threshold_point: 0.03
+  threshold_line: 2.0
+  min_length_line: 18
+  row_downsample: 1
+  max_dist: 7                # m (depth_factor 1). Written as YAML int: umapProcess reads it with an int param
+  min_dist: 0
+  hist_size: 175
+  depth_factor: 1.0
+  inverse_depth: false
+  enable_horizontal_merge: true
+  merge_horizontal_gap: 167          # base 300 px at fx 605.3, rescaled by 0.557
+  merge_max_row_gap: 17              # base 30
+  merge_min_vertical_overlap_ratio: 0.1
+  enable_adaptive_horizontal_merge: true
+  adaptive_merge_min_gap: 11         # base 20
+  adaptive_merge_max_gap: 167        # base 300
+  adaptive_merge_near_ratio: 0.25
+  adaptive_merge_far_ratio: 0.85
+  camera_frame: "scot_disc/rgbd_camera_optical_frame"
+  camera:
+    fx: 337.2
+    fy: 337.2
+    cx: 320.5
+    cy: 240.5
+    px: 320.5                # umapProcess reads px / py
+    py: 240.5
+
+tracker_node:
+  DYNAMIC_IOU_THRESHOLD: 0.07
+  DYNAMIC_DIST_THRESHOLD: 2.5
+  iou_weight: 0.3
+  dist_weight: 0.7
+  UNMATCHED_PUBLISH_TIMEOUT: 0.7
+  EXPANSION_RATE: 0.5
+  MAX_TRACKER_AGE: 0.7
+  DYNAMIC_VELOCITY_THRESHOLD: 0.10
+  DYNAMIC_VELOCITY_MAX: 5.0
+  CANDIDATE_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_COUNT: 1
+  AVERAGE_DEPLACEMENT_THRESHOLD: 0.1
+  HISTORY_SIZE: 10
+  STATUS_HISTORY_SIZE: 3
+  MIN_CONSECUTIVE_FRAMES_FOR_STATUS_CHANGE: 1
+  MIN_OBSTACLE_Z: 0.1          # code default; with output frame odom it is a real ground filter (floor z = 0)
+  COARSE_VIS_FRAME: "odom"
+  COARSE_OUTPUT_FRAME: "odom"
+  rematch:
+    enable: true
+    T_lost: 5.0
+    v_max: 2.0
+    margin: 0.5
+    probation_s: 1.0
+
+rematch_node:
+  SIMILARITY_THRESHOLD: -2.0   # GEO-ONLY: was 0.35 (hard appearance gate off)
+  SIMILARITY_WEIGHT: 0.0        # GEO-ONLY: was 0.5 (appearance cost term off)
+  IOU_THRESHOLD: -0.1
+  IOU_WEIGHT: 0.7
+  DISTANCE_THRESHOLD: 2.0
+  DISTANCE_WEIGHT: 0.5
+  MAX_TRACKER_AGE: 1.0
+  UNMATCHED_PUBLISH_TIMEOUT: 0.5
+  EXPANSION_RATE: 3.0
+  REMATCH_VIS_FRAME: "odom"
+  REMATCH_OUTPUT_FRAME: "odom"
+  rematch:
+    enable: true
+    T_lost: 5.0
+    v_max: 2.0
+    margin: 0.5
+    q_xy: 0.221          # LLR1 2026-11-27: m^2/s^3, white-noise acceleration of the relink prediction, MLE on 100 GT same-person DEV pairs (llr/llr_calib.py)
+                         # relink score = LLR_kin + LLR_app, accept iff > 0; appearance table = launch param app_calib_file (config/rematch_app_llr.csv). cos_thresh removed.
+    ema_alpha: 0.9
+    border_px: 2
+    image_w: 640         # Arena scot_disc camera
+    image_h: 480
+
+# Legacy switches, as rosbag_v11_base_vel.yaml (see include/umap/legacy_flags.h). true = exact v1 behaviour for that change.
+legacy:
+  dt: true
+  Q: true
+  R: true
+  update: true
+  dataflow: false   # (a) fine stage uses raw detections, observed only (user-approved bug fix)
+  cost: true
+  placeholder: true
+  nanbox: false     # ARENA-SPECIFIC (rosbag base: true): the sim depth image carries NaN / inf (Gazebo range limit), and v1's unfiltered NaN box froze the coarse tracker at its first detection (smoke v-p5s1011-v11vel-20261124); the filter only drops non-finite / non-physical boxes
+  velmeas: true     # switch 1 ON (also needs the launch arg legacy_velmeas:=true to start masktrack_node)
+  instsel: false    # switch 2 dropped

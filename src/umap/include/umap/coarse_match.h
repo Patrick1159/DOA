@@ -7,6 +7,8 @@
 #include <umap/gz_log.h>
 #include <umap/coarse_latch.h>
 #include <umap/Obstacles.h>
+#include <umap/TrackFeedbackArray.h>
+#include <umap/rematch_pool.h>
 #include <umap/gravity_rotation.h>
 #include <Eigen/Dense>
 #include <vector>
@@ -51,6 +53,19 @@ private:
     long n_readings_ = 0, n_pass_ = 0, n_late_ = 0, n_late_latched_ = 0, n_latched_ = 0, n_unmapped_ = 0;
     /// /model_output/velmeas_all callback: apply every reading with n > 0 to its coarse track (latch L1)
     void velmeasCallback(const umap::Obstacles& msg);
+
+    // Re-match interface (rematch/enable, plan 2026-11-26): pool of recently lost LATCHED tracks, probation entries, relink subscriber. All of it is inert
+    // (rm_on_ false) with the default parameters.
+    umap::rematch::Params rm_;                        // rematch/* parameters
+    bool rm_on_ = false;                              // rematch/enable AND the coarse-stage latch (legacy/dyntest, stage coarse)
+    umap::rematch::LostPool<umap::rematch::LostPoint> rm_pool_;   // lost latched coarse tracks (position at the last update, last update time)
+    std::map<int, double> rm_birth_;                  // coarse id -> stamp of the birth of the tracker
+    std::set<int> rm_probation_;                      // coarse ids sent as probation entries in the last dynamic_obstacles message
+    ros::Subscriber relink_sub_;                      // rematch/relink (TrackFeedbackArray) from the fine node
+    umap::GzCsv log_rm_;                              // rematch_coarse.csv.gz: pool size and probation entries per frame
+    long rm_n_relink_ = 0;                            // trackers latched by a relink message
+    /// rematch/relink callback: latch the live unlatched coarse track named by each TrackFeedback (cause: relink).
+    void relinkCallback(const umap::TrackFeedbackArray& msg);
 
     std::vector<onboardDetector::ObstacleTracker> trackers_; // Global list of trackers
     std::vector<Eigen::Vector3d> curr_measurements_; // x, y, z (output frame)

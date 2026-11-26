@@ -9,6 +9,7 @@
 #include <umap/TrackerDetailArray.h>
 #include <umap/RematchStatistics.h>
 #include <umap/TrackFeedbackArray.h>
+#include <umap/rematch_pool.h>
 
 #include <Eigen/Dense>
 #include <vector>
@@ -24,6 +25,7 @@
 #include <set>
 #include <map>
 #include <string>
+#include <fstream>
 
 class rematchNode{
 public:
@@ -51,6 +53,10 @@ public:
         Eigen::Vector3d init_vel = Eigen::Vector3d::Zero();
         Eigen::Matrix3d init_vel_cov = Eigen::Matrix3d::Zero();
         bool has_init_vel = false;
+        // re-match interface (rematch/enable): 2-D box top-left (px) and the entry kind. probation = a coarse entry that is not latched (confidence != 1.0):
+        // it enters the re-link step only, never normal association or a birth.
+        double box_x = 0.0, box_y = 0.0;
+        bool probation = false;
     };
 
     /// Appearance log-likelihood ratio ln p(s|same) - ln p(s|diff) as a function of the
@@ -115,6 +121,23 @@ private:
     std::set<int> last_tracker_ids_;
 
     void matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureFeature>& curr_obstacles);
+
+    // ── Re-match interface (rematch/enable, plan 2026-11-26): lost-track pool, re-link step, EMA feature, link map. Inert (rm_on_ false) by default. ──
+    umap::rematch::Params rm_;
+    bool rm_on_ = false;
+    umap::rematch::LostPool<onboardDetector::ObstacleTracker> rm_pool_;   // dropped non-tentative fine tracks (never published)
+    umap::rematch::LinkMap rm_links_;                                      // coarse id -> fine id of accepted re-links
+    ros::Publisher relink_pub_;                                            // rematch/relink (TrackFeedbackArray)
+    umap::GzCsv log_rm_cands_;                                             // rematch_cands.csv.gz
+    std::ofstream log_rm_events_;                                          // relink_events.csv
+    long rm_n_relink_ = 0;
+    AppearanceCalib rm_calib_;                                             // LLR1 appearance table of the relink score (rematch/app_calib_file)
+    std::string rm_app_calib_file_;
+    /// Re-link step: candidates = unmatched latched entries + unlinked probation entries; targets = pool entries + unmatched live tracks silent for
+    /// >= UNMATCHED_PUBLISH_TIMEOUT. Accepted pairs revive the target under its old fine id; `matched` gets the (tracker idx, candidate idx) pair of each.
+    void rematchRelink(const std::vector<ObstacleMeasureFeature>& curr_obstacles, std::vector<std::pair<int, int>>& matched, double current_time);
+    /// Feature update of a matched / revived tracker under rematch/enable: EMA with the clean-box rule (replaces the overwrite).
+    void rematchFeature(onboardDetector::ObstacleTracker& tr, const ObstacleMeasureFeature& cand, const std::vector<float>& stored_before) const;
     /// Birth of a track: initWithFeature, then (switch B v2, init_vel present) the measured birth velocity and the same-frame velocity update.
     void birthTrack(onboardDetector::ObstacleTracker& tr, const ObstacleMeasureFeature& cand, double current_time);
     std::vector<Eigen::Vector3d> getNextKFrameState(const onboardDetector::ObstacleTracker& tracker, int K);

@@ -54,8 +54,6 @@ private:
     void initializeKalmanFilter(const Eigen::Matrix3d& R0);
     /// Process noise used by every predict: 0.01 I (legacy/Q) or the rotated Q(dt).
     Eigen::MatrixXd processNoise(double dt) const;
-    /// Measurement covariance actually used: 0.1 I (legacy/R) or the supplied R.
-    static Eigen::Matrix3d effectiveR(const Eigen::Matrix3d& R);
     /// A(dt), Q(dt), predict.
     void propagate(double dt);
     /// v1 dt rule from lastUpdateTime (stored in legacy_dt_).
@@ -68,6 +66,8 @@ private:
     void measurementUpdate(const Eigen::Vector3d& measurement, const Eigen::Matrix3d& R, double timestamp, int history_size);
 
 public:
+    /// Measurement covariance actually used: 0.1 I (legacy/R) or the supplied R. (public since LLR1: the relink score uses the same R as the filter)
+    static Eigen::Matrix3d effectiveR(const Eigen::Matrix3d& R);
     /// q_xy, q_z: process-noise intensity of the horizontal / vertical axes of the gravity
     /// frame (z up). G: rotation taking gravity-frame vectors into the filter's frame.
     explicit ObstacleTracker(double q_xy = 1.0, double q_z = 0.05,
@@ -102,6 +102,12 @@ public:
     /// (the covariance of the measurement that produced v), and suppresses the first-update finite-difference velocity warm start (it would
     /// overwrite v). Call right after initWithFeature / init; refused (false) if the tracker is uninitialised or v / Pvv are not finite.
     bool initVelocity(const Eigen::Vector3d& v, const Eigen::Matrix3d& Pvv);
+    /// Re-match interface (rematch/enable only; never called otherwise): a lost track is continued by a new detection. Predicts to `timestamp`, sets the position
+    /// state to `measurement` with the (effective) measurement covariance (position-velocity cross terms zeroed), keeps the velocity mean, raises each velocity
+    /// variance to at least `min_vel_var` (the birth P0 value), and does the observation bookkeeping (lastUpdateTime = timestamp, histories, box dimensions).
+    void resetVelocity(double vel_var);   // re-match: velocity mean 0, velocity covariance vel_var*I, cross terms 0
+    void relinkTo(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, const Eigen::Matrix3d& R, double timestamp,
+                  double min_vel_var = 1.0, int history_size = 10);
     bool velInitExternal() const { return vel_init_external_; }
     /// Propagate the KF state to time t (no-op if the state is already at or past t).
     void predictTo(double t);
@@ -140,6 +146,7 @@ public:
     Eigen::Vector3d box_dimensions; // Dimensions of the 3D box (width, height, thickness)
     Eigen::Vector3d original_box_dimensions; // Original dimensions when last observed
     int update_count; // Number of updates received
+    Eigen::Vector3d last_post_pos = Eigen::Vector3d::Zero(); // position state right after the last observation (birth, update or re-link); written always, read only by the re-match interface
     bool was_dimension_expanded; // Flag to track if tracker was updated with dimension expansion
     float last_confidence = 1.0f; // last observation's confidence (forwarded to TrackerDetail)
 
@@ -157,6 +164,13 @@ public:
     double T_trigger = std::numeric_limits<double>::quiet_NaN();
     Eigen::Vector3d trig_v = Eigen::Vector3d::Zero();
     Eigen::Matrix3d trig_cov = Eigen::Matrix3d::Zero();
+    // re-match interface (rematch/enable only, LLR1 2026-11-27): KF state and covariance right after the last frame in which this track was updated
+    // (position and velocity updates, a birth or a re-link); rm_post_t < 0 = never taken. Written by snapshotPosterior(), read by the relink score.
+    Eigen::Matrix<double, 6, 1> rm_post_x = Eigen::Matrix<double, 6, 1>::Zero();
+    Eigen::Matrix<double, 6, 6> rm_post_P = Eigen::Matrix<double, 6, 6>::Identity();
+    double rm_post_t = -1.0;
+    void snapshotPosterior();
+    int latch_cause = 0;         // re-match interface: 1 = latched by a /rematch/relink message (rematch/enable only); 0 = by the velocity reading or not latched
     bool trig_init_ok = false;   // trig_v / trig_cov are expressed in the output frame and may be sent as init_vel
     // Stage-2 M-of-N confirmation (dyntest/confirm_m, confirm_n; coarse_latch.h): pass (1) / fail (0) of the last N valid readings, oldest first. Invalid
     // readings are not stored. Unused beyond the latch decision; with M = N = 1 it holds at most the last outcome and changes nothing.

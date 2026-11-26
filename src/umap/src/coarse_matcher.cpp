@@ -367,6 +367,7 @@ void trackerNode::matchAndUpdate(const std::vector<Eigen::Vector3d>& measurement
             // Add to mapping
             id_mapping_[new_id] = i; // tracker_id vs measurement idx
             born_ids.insert(new_id);
+            if (rm_on_) rm_birth_[new_id] = current_time;   // re-match interface: birth stamp (probation window)
             ROS_DEBUG_NAMED("Coarse tracker", "This tracker id is : %d ", new_id);
             if (!ext_ids) nextAvailableTrackerId++;
         }
@@ -467,6 +468,7 @@ void trackerNode::matchAndUpdate(const std::vector<Eigen::Vector3d>& measurement
         // Add new mapping
         id_mapping_[new_id] = idx;
         born_ids.insert(new_id);
+        if (rm_on_) rm_birth_[new_id] = current_time;   // re-match interface: birth stamp (probation window)
         ROS_INFO_STREAM("[Coarse tracker]" << "Creating new tracker for unmatched detection " << idx 
             << " with tracker id: " << new_id);
 
@@ -525,11 +527,23 @@ void trackerNode::matchAndUpdate(const std::vector<Eigen::Vector3d>& measurement
     umap::match_utils::removeStaleTrackers(
         trackers_, current_time, params_.MAX_TRACKER_AGE,
         [this](int dead_id) {
+            if (rm_on_) {
+                // re-match interface: a LATCHED tracker enters the lost pool with its position at the last update; an unlatched one never does.
+                // (the callback runs before the erase, so the tracker is still in trackers_)
+                for (const auto& tr : trackers_) {
+                    if (tr.track_id != dead_id) continue;
+                    umap::rematch::poolIfLatched(rm_pool_, tr.latched, umap::rematch::LostPoint(dead_id, tr.last_post_pos.x(), tr.last_post_pos.y(), tr.last_post_pos.z()),
+                                                 tr.getLastUpdateTime());
+                    break;
+                }
+                rm_birth_.erase(dead_id);
+            }
             ROS_WARN_STREAM("[Coarse tracker] Removing stale tracker ID: " << dead_id);
             last_mask_by_tracker_.erase(dead_id);
             last_box2d_by_tracker_.erase(dead_id);
             last_size3d_by_tracker_.erase(dead_id);
             tracker_paths_.erase(dead_id);
         });
+    if (rm_on_) rm_pool_.expire(current_time, rm_.T_lost);
 
 }

@@ -19,6 +19,8 @@
     <!-- Optional feature dump of several backbones on the CLIP node's own crops (para_clipnode.py ~dump_backbones / ~dump_dir); empty = off. -->
     <arg name="dump_backbones" default="" />
     <arg name="dump_dir" default="" />
+    <!-- Crop of the DINO / ResNet appearance path (para_clipnode.py ~crop_mode): bbox = shipped (default); maskfill_letterbox = background set to the ImageNet mean, mask bbox letterboxed to 224x224 (rematch arm). -->
+    <arg name="crop_mode" default="bbox" />
     <!-- Switch 1 (tracked-point velocity): "true" starts masktrack_node, puts the aggregator into its velmeas mode and sets legacy/velmeas (same logic as pilot_v11_nosam.launch);
          empty = keep the yaml value and do NOT start masktrack_node. -->
     <arg name="legacy_velmeas" default="true" />
@@ -81,6 +83,7 @@
         <param name="tracker_node/EXTERNAL_IDS" value="true" type="bool" if="$(eval arg('frontend') == 'segfirst')" />
         <param name="rematch/APPEARANCE_CALIB_FILE" value="$(arg appearance_calib_file)" />
         <param name="rematch/USE_APPEARANCE" value="$(arg use_appearance)" />
+        <param name="rematch_node/rematch/app_calib_file" value="$(find umap)/config/rematch_app_llr.csv" />   <!-- LLR1 relink appearance table; read only with rematch_node/rematch/enable -->
 
         <!-- inputs -->
         <remap from="/camera/aligned_depth_to_color/image_raw" to="$(arg depth_topic)" />
@@ -114,6 +117,7 @@
             <param name="run_sam" value="false" />
             <param name="dump_backbones" value="$(arg dump_backbones)" unless="$(eval arg('dump_backbones') == '')" />
             <param name="dump_dir" value="$(arg dump_dir)" unless="$(eval arg('dump_dir') == '')" />
+            <param name="crop_mode" value="$(arg crop_mode)" />
         </node>
         <node pkg="umap" type="para_aggregate.py" name="para_aggregate_node" output="screen">
             <param name="passthrough_sam" value="true" />

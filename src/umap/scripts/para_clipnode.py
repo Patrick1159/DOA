@@ -130,6 +130,13 @@ class ParaClipNode:
         self.image_processor = ImageProcessor(self.config)
         self.color_generator = ColorGenerator(self.config.MAX_COLORS)
         
+        # crop_mode (private param, default bbox = shipped preprocessing): maskfill_letterbox applies to the DINO / ResNet path only (crop_ops.py)
+        self.letterbox = (self.config.CROP_MODE == "maskfill_letterbox")
+        if self.letterbox and self.config.APPEARANCE_BACKBONE == "clip_vitb32":
+            rospy.logwarn("crop_mode maskfill_letterbox is DINO/ResNet only; backbone is clip_vitb32, using bbox")
+            self.letterbox = False
+        rospy.loginfo("crop_mode: %s" % ("maskfill_letterbox" if self.letterbox else "bbox"))
+
         # Optional feature dump (off unless ~dump_backbones and ~dump_dir are set)
         self.dump = None
         if self.config.DUMP_BACKBONES and self.config.DUMP_DIR:
@@ -189,12 +196,16 @@ class ParaClipNode:
         """Process dynamic obstacles and extract features"""
         # rospy.loginfo("Processing dynamic obstacles")
         
+        if not obstacles_msg.box_ids:
+            # Frame clock (2026-11-27): a frame with no dynamic obstacle is forwarded as an empty message with its own stamp, so the fine tracker
+            # predicts and ages its tracks on every frame (SORT convention: update on every frame, with empty detections too). Dropping it froze
+            # the fine tracker's lifecycle whenever no dynamic obstacle was in view: its tracks never aged out and a returning person could be
+            # re-associated to an id lost seconds earlier. No image work is needed for an empty frame.
+            self.obstacles_pub.publish(obstacles_msg)
+            return
+
         if self.current_image is None:
             rospy.logwarn("No current image available")
-            return
-        
-        if not obstacles_msg.box_ids:
-            # rospy.logwarn("No bounding boxes received")
             return
         
         try:
@@ -243,7 +254,8 @@ class ParaClipNode:
 
         # Phase 1: extract masks and ROIs for all obstacles. Keep the original
         # obstacle index so output features stay aligned with box_ids.
-        roi_data = []  # (index, box_id, roi)
+        roi_data = []  # (index, box_id, roi) roi = mask bbox crop (validity test, feature dump)
+        lb_crops = []  # crop_mode maskfill_letterbox: the 224x224 crop of each roi_data entry
         masks = []
         for i, box_id in enumerate(obstacles_msg.box_ids):
             try:
@@ -258,6 +270,8 @@ class ParaClipNode:
                     continue
 
                 roi_data.append((i, box_id, roi))
+                if self.letterbox:
+                    lb_crops.append(self.image_processor.extract_crop(image, mask, "maskfill_letterbox"))
 
             except Exception as e:
                 rospy.logerr(f"ROI extraction failed for box_id {box_id}: {e}")
@@ -273,10 +287,10 @@ class ParaClipNode:
         features = [dummy_feature.copy() for _ in obstacles_msg.box_ids]
         valid_rois = []
         if roi_data and self.config.RUN_CLIP:
-            batch_rois = [d[2] for d in roi_data]
+            batch_rois = lb_crops if self.letterbox else [d[2] for d in roi_data]
             clip_start = time.time()
             batch_features = self.model_manager.extract_appearance_features_batch(
-                batch_rois, boost=self.config.BOOST_CLIP)
+                batch_rois, boost=self.config.BOOST_CLIP, letterboxed=self.letterbox)
             clip_time = time.time() - clip_start
             processing_stats['clip_time'] = clip_time
 
@@ -396,6 +410,9 @@ def update_params(ExtractorConfig):
         db = [t.strip() for t in db.split(',') if t.strip()]
     ExtractorConfig.DUMP_BACKBONES = tuple(db)
     ExtractorConfig.DUMP_DIR = rospy.get_param('~dump_dir', '')
+    ExtractorConfig.CROP_MODE = rospy.get_param('~crop_mode', ExtractorConfig.CROP_MODE)
+    if ExtractorConfig.CROP_MODE not in ("bbox", "maskfill_letterbox"):
+        raise ValueError(f"invalid ~crop_mode '{ExtractorConfig.CROP_MODE}', expected bbox or maskfill_letterbox")
     for b in ExtractorConfig.DUMP_BACKBONES:
         if b not in ExtractorConfig.APPEARANCE_BACKBONES:
             raise ValueError(f"invalid ~dump_backbones entry '{b}', expected a subset of {ExtractorConfig.APPEARANCE_BACKBONES}")

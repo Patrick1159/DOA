@@ -62,6 +62,19 @@ rematchNode::rematchNode(ros::NodeHandle &nh) : nh_(nh), tf_listener_(tf_buffer_
     nh_.param("rematch_node/UNMATCHED_PUBLISH_TIMEOUT", rematch_params_.UNMATCHED_PUBLISH_TIMEOUT, 0.5);
     nh_.param("rematch_node/EXPANSION_RATE", rematch_params_.EXPANSION_RATE, 0.3);
 
+    // Re-match interface (default off; plan 2026-11-26). Names and defaults: plan section 2.
+    nh_.param("rematch_node/rematch/enable", rm_.enable, false);
+    nh_.param("rematch_node/rematch/T_lost", rm_.T_lost, 5.0);
+    nh_.param("rematch_node/rematch/v_max", rm_.v_max, 2.0);
+    nh_.param("rematch_node/rematch/margin", rm_.margin, 0.5);
+    nh_.param("rematch_node/rematch/q_xy", rm_.q_xy, 0.22);
+    nh_.param("rematch_node/rematch/app_calib_file", rm_app_calib_file_, std::string(""));
+    nh_.param("rematch_node/rematch/ema_alpha", rm_.ema_alpha, 0.9);
+    nh_.param("rematch_node/rematch/border_px", rm_.border_px, 2.0);
+    nh_.param("rematch_node/rematch/image_w", rm_.image_w, 0);
+    nh_.param("rematch_node/rematch/image_h", rm_.image_h, 0);
+    rm_on_ = rm_.enable;
+
     global_tracker_id_ = 0; // Initialize global tracker ID
 
     if (rematch_params_.USE_APPEARANCE) {
@@ -88,6 +101,24 @@ rematchNode::rematchNode(ros::NodeHandle &nh) : nh_(nh), tf_listener_(tf_buffer_
         if (umap::legacy::flags().dyntestFine())   // superseded fine-stage build only
             log_dyntest_.open(d, "fine_dyntest.csv.gz", "stamp,track_id,T,vx,vy,vz,s0,s1,s2,n,state_before,state_after");
     }
+    if (rm_on_) {
+        // relative name: /<ns>/rematch/relink in the Arena (the coarse node subscribes to the same relative name in the same namespace)
+        relink_pub_ = nh_.advertise<umap::TrackFeedbackArray>("rematch/relink", 20);
+        if (!rematch_params_.KF_LOG_DIR.empty()) {
+            const std::string &d = rematch_params_.KF_LOG_DIR;
+            log_rm_cands_.open(d, "rematch_cands.csv.gz",
+                               "stamp,cand_coarse_id,cand_kind,target_fine_id,target_where,gap_s,dist_xy,reach_r,cos,feat_ok,accepted,target_x,target_y,cand_x,cand_y,d2,logdetS,llr_kin,llr_app,score");
+            log_rm_events_.open(d + "/relink_events.csv");
+            log_rm_events_ << "stamp,fine_id,coarse_id,gap_s,dist_xy,cos,target_x,target_y,cand_x,cand_y,llr_kin,llr_app\n";
+        }
+        // LLR1: appearance term of the relink score, "s,llr" table calibrated on GT-labelled pairs (llr/llr_calib.py). Missing table = kinematics only (loud).
+        if (rm_app_calib_file_.empty() || !rm_calib_.load(rm_app_calib_file_))
+            ROS_ERROR("[Rematch] re-match appearance table '%s' missing or unreadable: relink score uses the kinematic LLR only", rm_app_calib_file_.c_str());
+        else
+            ROS_INFO("[Rematch] re-match appearance table loaded: %zu points from %s", rm_calib_.s.size(), rm_app_calib_file_.c_str());
+        ROS_INFO("[Rematch] re-match ON (LLR score): T_lost=%.2f s v_max=%.2f m/s margin=%.2f m q_xy=%.4f llr_app_clip=%.1f ema_alpha=%.2f border_px=%.1f image=%dx%d",
+                 rm_.T_lost, rm_.v_max, rm_.margin, rm_.q_xy, rematch_params_.LLR_APP_CLIP, rm_.ema_alpha, rm_.border_px, rm_.image_w, rm_.image_h);
+    }
     ROS_INFO("Rematch node initialized (M-of-N confirm M=%d N=%d, gate chi2=%.2f beta=%.3f llr_app_clip=%.1f use_appearance=%d kf q_xy=%.3f q_z=%.3f gravity_frame='%s' output_frame='%s' kf_log='%s').",
              rematch_params_.CONFIRM_M, rematch_params_.CONFIRM_N,
              rematch_params_.GATE_CHI2, rematch_params_.BETA, rematch_params_.LLR_APP_CLIP, rematch_params_.USE_APPEARANCE,
@@ -104,6 +135,8 @@ rematchNode::~rematchNode()
     log_confirm_.close();
     log_vel_nis_.close();
     log_dyntest_.close();
+    log_rm_cands_.close();
+    if (log_rm_events_.is_open()) log_rm_events_.close();
     ROS_INFO("Rematch node shutting down.");
 }
 
@@ -241,6 +274,11 @@ void rematchNode::obstacles2Tracker(const umap::Obstacles &dync_obstacle_msg)
         if (i < dync_obstacle_msg.confidence.size()) {
             obstacle.confidence = dync_obstacle_msg.confidence[i];
         }
+        if (rm_on_) {   // re-match interface: confidence 0.5 = probation entry (coarse track not latched); 2-D box corner for the clean-box test
+            obstacle.probation = obstacle.confidence < 0.999f;
+            if (i < dync_obstacle_msg.box_x.size()) obstacle.box_x = dync_obstacle_msg.box_x[i];
+            if (i < dync_obstacle_msg.box_y.size()) obstacle.box_y = dync_obstacle_msg.box_y[i];
+        }
         // switch 1 (legacy/velmeas): tracked-point velocity measurement carried with the detection (n = 0: none)
         if (umap::legacy::flags().velmeas && i < dync_obstacle_msg.meas_vel_n.size() && dync_obstacle_msg.meas_vel_n[i] > 0 &&
             dync_obstacle_msg.meas_vel.size() >= 3 * (i + 1) && dync_obstacle_msg.meas_vel_cov.size() >= 9 * (i + 1)) {
@@ -345,4 +383,8 @@ void rematchNode::obstacles2Tracker(const umap::Obstacles &dync_obstacle_msg)
     log_confirm_.flush();
     log_vel_nis_.flush();
     log_dyntest_.flush();
+    if (rm_on_) {
+        log_rm_cands_.flush();
+        if (log_rm_events_.is_open()) log_rm_events_.flush();
+    }
 }

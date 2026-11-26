@@ -16,6 +16,7 @@
 #include "ObstacleTracker.h"
 #include <ros/ros.h>
 #include <cmath>
+#include <algorithm>
 
 namespace onboardDetector {
 
@@ -94,6 +95,7 @@ void ObstacleTracker::init(const Eigen::Vector3d& initial_pos, const Eigen::Vect
     box_dimensions = bounding_box_size; // initialize bounding box size
     original_box_dimensions = bounding_box_size; // store original dimensions
     history_pos.push_back(initial_pos); // Store position history
+    last_post_pos = initial_pos;
     // Intentionally do NOT push a zero-velocity sample here. The first
     // entry in history_vel must come from a real update() so that
     // downstream SUSTAINED_VELOCITY checks see only observed velocities.
@@ -118,6 +120,7 @@ void ObstacleTracker::initWithFeature(const Eigen::Vector3d& initial_pos, const 
     lastUpdateTime = timestamp;
     state_time_ = timestamp;
     history_pos.push_back(initial_pos); // Store position history
+    last_post_pos = initial_pos;
     // See note in init() above; keep history_vel empty until first update().
     isDynamic = true; // Initialize as dynamic
     was_dimension_expanded = false; // Initialize dimension expansion flag
@@ -230,6 +233,7 @@ void ObstacleTracker::filterUpdate(const Eigen::Vector3d& measurement, const Eig
 
 void ObstacleTracker::recordObservation(const Eigen::Vector3d& measurement, double timestamp, int history_size) {
     lastUpdateTime = timestamp;
+    last_post_pos << kf.output(0), kf.output(1), kf.output(2);
 
     // Store position history
     history_pos.push_back(measurement);
@@ -317,6 +321,44 @@ bool ObstacleTracker::initVelocity(const Eigen::Vector3d& v, const Eigen::Matrix
         for (int c = 0; c < 3; ++c) kf.setCovariance(3 + r, 3 + c, Pvv(r, c));
     vel_init_external_ = true;
     return true;
+}
+
+void ObstacleTracker::relinkTo(const Eigen::Vector3d& measurement, const Eigen::Vector3d& dimensions, const Eigen::Matrix3d& R, double timestamp,
+                               double min_vel_var, int history_size) {
+    if (!initialized) return;
+    predictTo(timestamp);
+    state_time_ = timestamp;
+    const Eigen::Matrix3d Re = effectiveR(R);
+    for (int i = 0; i < 3; ++i) kf.setState(i, measurement[i]);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) {
+            kf.setCovariance(r, 3 + c, 0.0);
+            kf.setCovariance(3 + c, r, 0.0);
+            kf.setCovariance(r, c, Re(r, c));
+        }
+    for (int i = 3; i < 6; ++i) kf.setCovariance(i, i, std::max(kf.covariance(i, i), min_vel_var));
+    recordObservation(measurement, timestamp, history_size);
+    box_dimensions << dimensions.x(), dimensions.y(), dimensions.z();
+    original_box_dimensions = box_dimensions;
+    was_dimension_expanded = false;
+    update_count++;
+}
+
+void ObstacleTracker::snapshotPosterior() {
+    for (int i = 0; i < 6; ++i) {
+        rm_post_x(i) = kf.output(i);
+        for (int j = 0; j < 6; ++j) rm_post_P(i, j) = kf.covariance(i, j);
+    }
+    rm_post_t = state_time_;
+}
+
+void ObstacleTracker::resetVelocity(double vel_var) {
+    if (!initialized) return;
+    for (int i = 3; i < 6; ++i) {
+        kf.setState(i, 0.0);
+        for (int j = 0; j < 6; ++j) { kf.setCovariance(i, j, 0.0); kf.setCovariance(j, i, 0.0); }
+        kf.setCovariance(i, i, vel_var);
+    }
 }
 
 void ObstacleTracker::predictOnly(double current_time) {

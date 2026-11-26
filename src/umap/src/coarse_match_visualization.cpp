@@ -450,6 +450,59 @@ void trackerNode::publishVisualization() {
             obstacles_msg.obstacles_history_pos.push_back(his_path);
         }
 
+        // 3.2b) Re-match interface (rematch/enable, dynamic message only): PROBATION entries. A matched, still unlatched coarse track within probation_s of its
+        // birth that lies in the reach disk of a lost latched track of the pool is sent like a latched entry (same fields, init_vel zeros) with confidence 0.5.
+        // The fine node compares it with its lost dynamic tracks and never births a track from it; if it accepts a re-link it latches the coarse track over rematch/relink.
+        if (mode == 2 && rm_on_) {
+            rm_probation_.clear();
+            const double now = current_time.toSec();
+            rm_pool_.expire(now, rm_.T_lost);
+            for (const auto& mapping : id_mapping_) {
+                int measurement_id = mapping.second;
+                int tracker_index = -1, tracker_id = -1;
+                if (rm_pool_.empty()) break;
+                if (!resolveMapping(mapping.first, tracker_index, tracker_id)) continue;
+                const auto& tr = trackers_[tracker_index];
+                if (tr.latched) continue;   // sent above
+                const auto born = rm_birth_.find(tracker_id);
+                if (born == rm_birth_.end() || now - born->second > rm_.probation_s) continue;
+                auto state = tr.getState();
+                if (!umap::rematch::anyInReach(rm_pool_, state.position.x(), state.position.y(), now, rm_.v_max, rm_.margin)) continue;
+
+                obstacles_msg.box_ids.push_back(tracker_id);
+                obstacles_msg.centroid_x.push_back(state.position.x());
+                obstacles_msg.centroid_y.push_back(state.position.y());
+                obstacles_msg.centroid_z.push_back(state.position.z());
+                obstacles_msg.width.push_back(curr_sizes_[measurement_id][0]);
+                obstacles_msg.height.push_back(curr_sizes_[measurement_id][1]);
+                obstacles_msg.thickness.push_back(curr_sizes_[measurement_id][2]);
+                obstacles_msg.mask.push_back(curr_masks_[measurement_id]);
+                obstacles_msg.box_x.push_back(umap::box2d::at0(curr_boxes2D_raw_.x, measurement_id));
+                obstacles_msg.box_y.push_back(umap::box2d::at0(curr_boxes2D_raw_.y, measurement_id));
+                obstacles_msg.box_width.push_back(umap::box2d::at0(curr_boxes2D_raw_.width, measurement_id));
+                obstacles_msg.box_height.push_back(umap::box2d::at0(curr_boxes2D_raw_.height, measurement_id));
+                obstacles_msg.observed.push_back(true);
+                pushMeas(measurement_id);
+                obstacles_msg.confidence.push_back(0.5f);   // candidate (probation)
+                pushInit(tr);                                // unlatched: zeros
+                nav_msgs::Path his_path;
+                his_path.header.frame_id = kFrameId;
+                his_path.header.stamp = current_time;
+                for (const auto& pos : state.history_pos) {
+                    geometry_msgs::PoseStamped pose_stamped;
+                    pose_stamped.header.frame_id = kFrameId;
+                    pose_stamped.header.stamp = current_time;
+                    pose_stamped.pose.position.x = pos.x();
+                    pose_stamped.pose.position.y = pos.y();
+                    pose_stamped.pose.position.z = pos.z();
+                    pose_stamped.pose.orientation.w = 1.0;
+                    his_path.poses.push_back(pose_stamped);
+                }
+                obstacles_msg.obstacles_history_pos.push_back(his_path);
+                rm_probation_.insert(tracker_id);
+            }
+        }
+
         // 3.3) Candidate early-publish: trackers that are matched this frame
         // and already have a non-trivial KF velocity, but have not yet passed
         // the SUSTAINED hysteresis (tracker.isDynamic == false). These are

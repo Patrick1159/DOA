@@ -188,7 +188,7 @@ class ParaMsgAggregator:
         for attr in [
             'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
             'thickness', 'height', 'width', 'box_x', 'box_y',
-            'box_width', 'box_height', 'observed',
+            'box_width', 'box_height', 'observed', 'confidence',
             'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
         ]:
             setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
@@ -213,6 +213,11 @@ class ParaMsgAggregator:
             self._join_exact(None, c)
 
     def _clip_exact_callback(self, clip_msg: Obstacles):
+        if not clip_msg.box_ids:
+            # Frame clock (2026-11-27): an empty frame (forwarded by the CLIP node) needs no velocity and has no SAM-slot partner (masktrack's
+            # _publish skips empty messages), so it is published at once; waiting for the join would release it 1 s of stamps late, out of order.
+            self._synced_callback(clip_msg, clip_msg)
+            return
         k = self._key(clip_msg)
         with self._lock:
             vel = self._vel_cache.pop(k, None)
@@ -242,7 +247,7 @@ class ParaMsgAggregator:
         for attr in [
             'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
             'thickness', 'height', 'width', 'box_x', 'box_y',
-            'box_width', 'box_height', 'observed',
+            'box_width', 'box_height', 'observed', 'confidence',
             'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
         ]:
             setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
@@ -276,7 +281,7 @@ class ParaMsgAggregator:
         for attr in [
             'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
             'thickness', 'height', 'width', 'box_x', 'box_y',
-            'box_width', 'box_height', 'observed',
+            'box_width', 'box_height', 'observed', 'confidence',
             'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
         ]:
             setattr(clip_as_geometry, attr, getattr(clip_msg, attr))
@@ -299,7 +304,7 @@ class ParaMsgAggregator:
             for attr in [
                 'box_ids', 'centroid_x', 'centroid_y', 'centroid_z',
                 'thickness', 'height', 'width', 'box_x', 'box_y',
-                'box_width', 'box_height', 'observed',
+                'box_width', 'box_height', 'observed', 'confidence',
                 'meas_x', 'meas_y', 'meas_z', 'meas_depth', 'meas_cov'
             ]:
                 setattr(aggregated_msg, attr, getattr(sam_msg, attr))

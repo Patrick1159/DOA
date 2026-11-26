@@ -73,6 +73,16 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
     // v1 fusion: the latch also needs v1's motion cues (tracker.isDynamic of isDynamicTracker: speed band, mean displacement, sustained speed, consecutive-status rule)
     nh_.param("dyntest/fuse_v1", fuse_v1_, false);
 
+    // Re-match interface (default off; plan 2026-11-26). Needs the coarse-stage latch: the pool holds latched tracks and the relink message latches.
+    nh_.param("tracker_node/rematch/enable", rm_.enable, false);
+    nh_.param("tracker_node/rematch/T_lost", rm_.T_lost, 5.0);
+    nh_.param("tracker_node/rematch/v_max", rm_.v_max, 2.0);
+    nh_.param("tracker_node/rematch/margin", rm_.margin, 0.5);
+    nh_.param("tracker_node/rematch/probation_s", rm_.probation_s, 1.0);
+    rm_on_ = rm_.enable && umap::legacy::flags().dyntestCoarse();
+    if (rm_.enable && !rm_on_)
+        ROS_WARN("[Coarse tracker] rematch/enable is true but legacy/dyntest stage coarse is off: the re-match interface needs the coarse-stage latch, it stays OFF");
+
     // K6 logs
     nh_.param("kf_log/DIR", params_.KF_LOG_DIR, std::string(""));
     if (!params_.KF_LOG_DIR.empty()) {
@@ -89,6 +99,14 @@ trackerNode::trackerNode(ros::NodeHandle& nh) : nh_(nh), tf_listener_(tf_buffer_
             log_latch_.open(params_.KF_LOG_DIR, "coarse_latch.csv.gz",
                             std::string("stamp,box_id,track_id,n,T,pass,late,newly_latched,mapped,latest_coarse_stamp,latch_state_before") +
                                 ((confirm_m_ > 1 || confirm_n_ > 1) ? ",pass_count" : "") + (fuse_v1_ ? ",v1_dyn" : ""));
+    }
+    if (rm_on_) {
+        // relative name: /<ns>/rematch/relink in the Arena (the fine node advertises the same relative name in the same namespace)
+        relink_sub_ = nh_.subscribe("rematch/relink", 20, &trackerNode::relinkCallback, this);
+        if (!params_.KF_LOG_DIR.empty())
+            log_rm_.open(params_.KF_LOG_DIR, "rematch_coarse.csv.gz", "stamp,n_pool,n_probation,n_relinked_total");
+        ROS_INFO("[Coarse tracker] rematch ON: pool T_lost=%.2f s, reach v_max=%.2f m/s + margin %.2f m, probation_s=%.2f s; subscribed to rematch/relink",
+                 rm_.T_lost, rm_.v_max, rm_.margin, rm_.probation_s);
     }
     // switch B v2 (legacy/dyntest, stage coarse): observed-track topic out, readings in. Topic names are relative / absolute exactly as the other topics
     // of this node (the Arena launch remaps the absolute one into the /v11 namespace).
@@ -108,6 +126,7 @@ trackerNode::~trackerNode() {
     log_nis_.close();
     log_tracks_.close();
     log_latch_.close();
+    log_rm_.close();
     if (umap::legacy::flags().dyntestCoarse())
         ROS_INFO("[Tracker] latch: readings=%ld pass=%ld late=%ld late_and_latched=%ld latched_tracks=%ld unmapped=%ld", n_readings_, n_pass_, n_late_,
                  n_late_latched_, n_latched_, n_unmapped_);
@@ -235,6 +254,10 @@ void trackerNode::boxes3DCallback(const umap::BoundingBoxes3D& boxes3D_msg) {
     log_dets_.flush();
     log_nis_.flush();
     log_tracks_.flush();
+    if (rm_on_) {
+        log_rm_.row("%.6f,%zu,%zu,%ld\n", stamp.toSec(), rm_pool_.size(), rm_probation_.size(), rm_n_relink_);
+        log_rm_.flush();
+    }
 
     const size_t total_boxes = boxes3D_msg.box_ids.size();
     ROS_INFO_STREAM("[Coarse tracker] Frame summary: " << measurements.size()
@@ -293,6 +316,32 @@ void trackerNode::velmeasCallback(const umap::Obstacles& msg) {
                        o.T, o.pass ? 1 : 0, late ? 1 : 0, o.newly_latched ? 1 : 0, latest_coarse_stamp_, before, confirm_on ? o.pass_count : v1_dyn, v1_dyn);
     }
     log_latch_.flush();
+}
+
+/// @brief Re-match interface: the fine node accepted a re-link of the candidate entry `id` (a probation entry) to a lost fine track. The coarse track
+/// is latched now (latch_stamp = the frame stamp of the relink, trig_v = the fine KF velocity, cause = relink). One CSV-style log line per event; ids that
+/// are not live unlatched coarse tracks are logged and ignored. Single-threaded node (ros::spin), no locking.
+void trackerNode::relinkCallback(const umap::TrackFeedbackArray& msg) {
+    if (!rm_on_) return;
+    for (const auto& f : msg.tracks) {
+        onboardDetector::ObstacleTracker* tr = nullptr;
+        for (auto& t : trackers_)
+            if (t.track_id == f.id) { tr = &t; break; }
+        if (!tr) {
+            ROS_INFO("[Coarse tracker] RELINK stamp=%.6f coarse_id=%d result=ignored_not_live", f.state_time, f.id);
+            continue;
+        }
+        if (tr->latched) {
+            ROS_INFO("[Coarse tracker] RELINK stamp=%.6f coarse_id=%d result=ignored_already_latched", f.state_time, f.id);
+            continue;
+        }
+        tr->latched = true;
+        tr->latch_stamp = f.state_time;
+        tr->trig_v = Eigen::Vector3d(f.x[3], f.x[4], f.x[5]);
+        tr->latch_cause = 1;
+        ++rm_n_relink_;
+        ROS_INFO("[Coarse tracker] RELINK stamp=%.6f coarse_id=%d result=latched cause=relink", f.state_time, f.id);
+    }
 }
 
 /// @brief Look up source_frame -> COARSE_OUTPUT_FRAME at `stamp`; p_out = C p_in + t.

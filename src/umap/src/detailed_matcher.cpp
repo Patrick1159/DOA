@@ -12,6 +12,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <iomanip>
 
 constexpr double rematchNode::kInvalidCost;
 
@@ -337,7 +338,8 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
     id_mapping_.clear();
 
     // 0. 若tracker列表为空，则直接将观测的obstacles转为tracker加入
-    if (trackers_.empty()) {
+    // (rematch/enable: the general path below also runs with no live tracker, the pool may hold a re-link target and probation entries must not be born)
+    if (trackers_.empty() && !rm_on_) {
         for (size_t i = 0; i < curr_obstacles.size(); i++) {
             onboardDetector::ObstacleTracker new_tracker(rematch_params_.KF_Q_XY, rematch_params_.KF_Q_Z, grav_.G());
             new_tracker.initWithFeature(curr_obstacles[i].centroid_measurement, curr_obstacles[i].dimension, curr_obstacles[i].feature, current_time, global_tracker_id_, curr_obstacles[i].R);
@@ -358,10 +360,26 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
 
     // 1. 计算cost
     const bool legacy_cost = umap::legacy::flags().cost;
-    Eigen::MatrixXd cost_matrix = legacy_cost ? getCostMatrixLegacy(trackers_, curr_obstacles) : getCostMatrix(trackers_, curr_obstacles);
+    // rematch/enable: normal association runs on the latched entries plus the probation entries whose coarse id is linked to a fine track; the other
+    // probation entries only enter the re-link step. Indices of the sub-list are mapped back to curr_obstacles right after the association.
+    std::vector<ObstacleMeasureFeature> rm_sub;
+    std::vector<int> rm_map;
+    if (rm_on_) {
+        for (size_t j = 0; j < curr_obstacles.size(); ++j) {
+            if (curr_obstacles[j].probation && !rm_links_.has(curr_obstacles[j].box_id)) continue;
+            rm_sub.push_back(curr_obstacles[j]);
+            rm_map.push_back(static_cast<int>(j));
+        }
+    }
+    const std::vector<ObstacleMeasureFeature>& assoc_obs = rm_on_ ? rm_sub : curr_obstacles;
+    Eigen::MatrixXd cost_matrix = legacy_cost ? getCostMatrixLegacy(trackers_, assoc_obs) : getCostMatrix(trackers_, assoc_obs);
 
     // 2. 执行匈牙利算法
     auto matched_pairs = legacy_cost ? associationLegacy(cost_matrix) : association(cost_matrix);
+    if (rm_on_) {
+        for (auto &m : matched_pairs) m.second = rm_map[m.second];
+        for (auto &p : pair_info_) p.cand_idx = rm_map[p.cand_idx];
+    }
     for (const auto &match : matched_pairs) {
         for (auto &p : pair_info_) {
             if (p.track_idx == match.first && p.cand_idx == match.second) p.assigned = true;
@@ -380,7 +398,10 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
         int measurement_idx = match.second;
 
         if (tracker_idx < trackers_.size() && measurement_idx < curr_obstacles.size()) {
+            std::vector<float> rm_feat_before;
+            if (rm_on_) rm_feat_before = trackers_[tracker_idx].obcstacleClipFeatures;
             trackers_[tracker_idx].updateWithFeature(curr_obstacles[measurement_idx].centroid_measurement, curr_obstacles[measurement_idx].dimension, curr_obstacles[measurement_idx].R, curr_obstacles[measurement_idx].feature, current_time);
+            if (rm_on_) rematchFeature(trackers_[tracker_idx], curr_obstacles[measurement_idx], rm_feat_before);   // EMA instead of the overwrite
             const auto &st = trackers_[tracker_idx].getLastUpdateStat();
             if (st.valid) {
                 log_nis_.row("%.6f,%d,%.6f,%.6f,%.6f\n", current_time, trackers_[tracker_idx].track_id,
@@ -419,10 +440,22 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
         }
     }
 
+    // 3a. rematch/enable (LLR1): posterior of every track updated this frame (after its position and velocity updates), for the relink prediction
+    if (rm_on_)
+        for (const auto &m : matched_pairs)
+            if (m.first >= 0 && m.first < static_cast<int>(trackers_.size())) trackers_[m.first].snapshotPosterior();
+    // 3b. rematch/enable: re-link step (after the normal association, before the births)
+    if (rm_on_) rematchRelink(curr_obstacles, matched_pairs, current_time);
+
     // 4. 处理未匹配的检测: 将其作为new_tracker加入
     const size_t n_old_trackers = trackers_.size(); // tracks that existed before this message's births
     // 4.1. 找到未匹配的detections
     std::vector<int> unmatched = umap::match_utils::findUnmatchedDetections(matched_pairs, curr_obstacles.size());
+    if (rm_on_) {   // an unmatched probation entry (not linked) is dropped: no birth, no publish
+        unmatched.erase(std::remove_if(unmatched.begin(), unmatched.end(),
+                                       [&](int idx) { return curr_obstacles[idx].probation && !rm_links_.has(curr_obstacles[idx].box_id); }),
+                        unmatched.end());
+    }
     // 4.2. 创建new_tracker并加入
     for (int idx : unmatched) {
         ROS_INFO_STREAM("Creating new tracker for unmatched detection " << idx);
@@ -434,6 +467,7 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
         // velocity warm-start needs two distinct observations.
         new_tracker.last_confidence = curr_obstacles[idx].confidence;
         umap::outlier::beginConfirmation(new_tracker, rematch_params_.CONFIRM_M); // tentative until M hits in N frames
+        if (rm_on_) new_tracker.snapshotPosterior();
         trackers_.push_back(new_tracker);
         
         id_mapping_[global_tracker_id_] = idx;
@@ -523,12 +557,203 @@ void rematchNode::matchAndUpdate(const std::vector<rematchNode::ObstacleMeasureF
     // 7. 更新tracker的生命周期
     umap::match_utils::removeStaleTrackers(
         trackers_, current_time, rematch_params_.MAX_TRACKER_AGE,
-        [](int /*dead_id*/) { /* detailed node has no per-tracker caches to prune */ });
+        [this](int dead_id) {
+            /* detailed node has no per-tracker caches to prune */
+            if (!rm_on_) return;
+            // rematch/enable: the dropped track (not a tentative one) goes to the lost pool instead of being deleted; its links die with it.
+            // (the callback runs before the erase, so the tracker is still in trackers_)
+            for (const auto &tr : trackers_) {
+                if (tr.track_id != dead_id) continue;
+                if (!tr.tentative) rm_pool_.add(tr, tr.getLastUpdateTime());
+                break;
+            }
+            rm_links_.eraseFine(dead_id);
+        });
+    if (rm_on_) {
+        rm_pool_.expire(current_time, rm_.T_lost);
+        rm_links_.expire(current_time, rm_.T_lost);
+    }
 
     // ── Profiling: matchAndUpdate done ────────────────────────────────────────
     tp_update_done_ = std::chrono::steady_clock::now();
     stat_num_matched_   = static_cast<int>(matched_pairs.size());
     stat_num_unmatched_ = static_cast<int>(unmatched.size());
+}
+
+/// @brief rematch/enable feature rule (plan 2026-11-26 item 6): the stored feature is not overwritten by the new one. No 384-d feature yet -> store it;
+/// else, if the candidate's box is clean (all edges >= border_px from the image border), f <- normalize(alpha f + (1 - alpha) f_new); else keep f.
+/// `stored_before` is the tracker's feature before updateWithFeature overwrote it.
+void rematchNode::rematchFeature(onboardDetector::ObstacleTracker &tr, const ObstacleMeasureFeature &cand, const std::vector<float> &stored_before) const {
+    tr.obcstacleClipFeatures = stored_before;
+    const bool clean = umap::rematch::isCleanBox(cand.box_x, cand.box_y, cand.box2D.x(), cand.box2D.y(), rm_.image_w, rm_.image_h, rm_.border_px);
+    umap::rematch::emaUpdate(tr.obcstacleClipFeatures, cand.feature, clean, rm_.ema_alpha);
+}
+
+/// @brief rematch/enable re-link step. See rematch.h. Candidates: observed entries not matched by the normal association, except probation entries that
+/// are already linked (those follow the normal path). Targets: non-tentative live tracks that were not matched this frame and have been silent for
+/// >= UNMATCHED_PUBLISH_TIMEOUT, and every pool entry. A pair is feasible iff the target's reach disk (posterior position at its last update, gap = stamp -
+/// last update, xy) holds the candidate measurement (hard physical bound). Score (LLR1, plan 2026-11-27) = LLR_kin + LLR_app: LLR_kin = kinematic LLR of the
+/// candidate under the target's posterior snapshot propagated over the gap (white-noise acceleration q_xy) against a uniform density over the reach disk;
+/// LLR_app = calibrated appearance LLR of the cosine (0 if a feature is not 384-d or no table). Munkres on -score, accepted iff score > 0.
+void rematchNode::rematchRelink(const std::vector<ObstacleMeasureFeature> &obs, std::vector<std::pair<int, int>> &matched, double now) {
+    rm_pool_.expire(now, rm_.T_lost);
+    rm_links_.expire(now, rm_.T_lost);
+
+    std::vector<char> cand_matched(obs.size(), 0), trk_matched(trackers_.size(), 0);
+    for (const auto &m : matched) {
+        if (m.second >= 0 && m.second < static_cast<int>(obs.size())) cand_matched[m.second] = 1;
+        if (m.first >= 0 && m.first < static_cast<int>(trk_matched.size())) trk_matched[m.first] = 1;
+    }
+    std::vector<int> cands;
+    for (size_t j = 0; j < obs.size(); ++j) {
+        if (cand_matched[j]) continue;
+        if (obs[j].probation && rm_links_.has(obs[j].box_id)) continue;
+        cands.push_back(static_cast<int>(j));
+    }
+    struct Target { bool in_pool; size_t idx; };
+    std::vector<Target> targets;
+    for (size_t i = 0; i < trackers_.size(); ++i)
+        if (!trk_matched[i] && !trackers_[i].tentative && now - trackers_[i].getLastUpdateTime() >= rematch_params_.UNMATCHED_PUBLISH_TIMEOUT)
+            targets.push_back(Target{false, i});
+    for (size_t k = 0; k < rm_pool_.items().size(); ++k) targets.push_back(Target{true, k});
+    if (cands.empty() || targets.empty()) return;
+
+    const int nC = static_cast<int>(cands.size()), nT = static_cast<int>(targets.size());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    struct PairRow { bool in_reach; bool feat_ok; double gap, dist, reach, cos, d2, logdet, llr_kin, llr_app, score; };
+    std::vector<PairRow> rows(static_cast<size_t>(nC) * nT);
+    std::vector<double> cosv(rows.size(), nan);
+    std::vector<char> feas(rows.size(), 0);
+    auto targetRef = [&](const Target &t) -> const onboardDetector::ObstacleTracker & {
+        return t.in_pool ? rm_pool_.items()[t.idx].obj : trackers_[t.idx];
+    };
+    for (int a = 0; a < nC; ++a) {
+        const auto &c = obs[cands[a]];
+        for (int b = 0; b < nT; ++b) {
+            const auto &tr = targetRef(targets[b]);
+            const size_t k = static_cast<size_t>(a) * nT + b;
+            PairRow &r = rows[k];
+            r.gap = now - tr.getLastUpdateTime();
+            r.dist = umap::rematch::distXY(c.centroid_measurement.x(), c.centroid_measurement.y(), tr.last_post_pos.x(), tr.last_post_pos.y());
+            r.reach = umap::rematch::reachRadius(r.gap, rm_.v_max, rm_.margin);
+            r.in_reach = r.dist <= r.reach;
+            r.feat_ok = umap::rematch::is384(tr.obcstacleClipFeatures) && umap::rematch::is384(c.feature);
+            r.cos = r.feat_ok ? umap::rematch::cosine(tr.obcstacleClipFeatures, c.feature) : nan;
+            // kinematic LLR from the posterior snapshot (fallback for a track without one: last posterior position, zero velocity, unit velocity variance)
+            umap::rematch::Post2 po;
+            double t_post = tr.getLastUpdateTime();
+            if (tr.rm_post_t >= 0.0) {
+                const auto &x = tr.rm_post_x;
+                const auto &P = tr.rm_post_P;
+                po.px = x(0); po.py = x(1); po.vx = x(3); po.vy = x(4);
+                po.Ppp[0] = P(0, 0); po.Ppp[1] = P(0, 1); po.Ppp[2] = P(1, 1);
+                po.Ppv[0] = P(0, 3); po.Ppv[1] = P(0, 4); po.Ppv[2] = P(1, 3); po.Ppv[3] = P(1, 4);
+                po.Pvv[0] = P(3, 3); po.Pvv[1] = P(3, 4); po.Pvv[2] = P(4, 4);
+                t_post = tr.rm_post_t;
+            } else {
+                po.px = tr.last_post_pos.x(); po.py = tr.last_post_pos.y();
+                po.Ppp[0] = po.Ppp[2] = 0.1; po.Pvv[0] = po.Pvv[2] = 1.0;
+            }
+            const Eigen::Matrix3d Re = onboardDetector::ObstacleTracker::effectiveR(c.R);
+            const double Rxy[3] = {Re(0, 0), Re(0, 1), Re(1, 1)};
+            const auto kin = umap::rematch::kinematicLLR(c.centroid_measurement.x(), c.centroid_measurement.y(), po, Rxy, now - t_post, rm_.q_xy, rm_.v_max, rm_.margin);
+            r.d2 = kin.ok ? kin.d2 : nan; r.logdet = kin.ok ? kin.logdet : nan;
+            r.llr_kin = kin.ok ? kin.llr : nan;
+            r.llr_app = 0.0;
+            if (std::isfinite(r.cos) && rm_calib_.loaded)
+                r.llr_app = std::max(-rematch_params_.LLR_APP_CLIP, std::min(rematch_params_.LLR_APP_CLIP, rm_calib_.lookup(r.cos)));
+            r.score = kin.ok ? r.llr_kin + r.llr_app : nan;
+            cosv[k] = r.score;
+            feas[k] = (r.in_reach && kin.ok) ? 1 : 0;
+        }
+    }
+    const auto acc = umap::rematch::assignThreshold(nC, nT, cosv, feas, 0.0);   // cosv holds the LLR score: accept iff score >= 0
+    std::vector<char> accepted(rows.size(), 0);
+    for (const auto &p : acc) accepted[static_cast<size_t>(p.cand) * nT + p.target] = 1;
+
+    // K6: every (candidate, target) pair inside the reach disk
+    for (int a = 0; a < nC; ++a) {
+        const auto &c = obs[cands[a]];
+        for (int b = 0; b < nT; ++b) {
+            const size_t k = static_cast<size_t>(a) * nT + b;
+            const PairRow &r = rows[k];
+            if (!r.in_reach) continue;
+            const auto &tr = targetRef(targets[b]);
+            log_rm_cands_.row("%.6f,%d,%s,%d,%s,%.4f,%.4f,%.4f,%.6f,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n", now, c.box_id, c.probation ? "probation" : "latched", tr.track_id,
+                              targets[b].in_pool ? "pool" : "live", r.gap, r.dist, r.reach, r.cos, r.feat_ok ? 1 : 0, accepted[k] ? 1 : 0,
+                              tr.last_post_pos.x(), tr.last_post_pos.y(), c.centroid_measurement.x(), c.centroid_measurement.y(), r.d2, r.logdet, r.llr_kin, r.llr_app, r.score);
+        }
+    }
+    if (acc.empty()) return;
+
+    // Revive. Pool targets are collected first and pushed after the loop, so references into trackers_ stay valid while it runs.
+    std::vector<onboardDetector::ObstacleTracker> revived_from_pool;
+    std::vector<int> revived_pool_ids;
+    umap::TrackFeedbackArray msg;
+    msg.header.stamp = ros::Time(now);
+    msg.header.frame_id = rematch_params_.REMATCH_OUTPUT_FRAME;
+    std::vector<std::pair<size_t, int>> pool_pairs;   // (index in revived_from_pool, candidate index)
+    for (const auto &p : acc) {
+        const auto &c = obs[cands[p.cand]];
+        const Target &tg = targets[p.target];
+        const size_t k = static_cast<size_t>(p.cand) * nT + p.target;
+        onboardDetector::ObstacleTracker tmp;
+        onboardDetector::ObstacleTracker *tr = nullptr;
+        if (tg.in_pool) {
+            tmp = rm_pool_.items()[tg.idx].obj;
+            tr = &tmp;
+        } else {
+            tr = &trackers_[tg.idx];
+        }
+        const double tx = tr->last_post_pos.x(), ty = tr->last_post_pos.y();
+        tr->setGravityRotation(grav_.G());
+        tr->relinkTo(c.centroid_measurement, c.dimension, c.R, now, 1.0);   // P0 velocity variance of a birth is 1.0 (initializeKalmanFilter)
+        {   // the reach gate assumes |v_xy| <= v_max; an inherited velocity above it is not physical (e.g. a start-up birth transient): restart it from the birth prior
+            const double vx = tr->getState().velocity.x(), vy = tr->getState().velocity.y();
+            if (std::sqrt(vx * vx + vy * vy) > rm_.v_max) tr->resetVelocity(1.0);
+        }
+        if (c.vel_n > 0) {   // switch 1: the usual velocity update after the position update
+            double vd2 = 0.0, vlogdet = 0.0;
+            const double pv0 = tr->getCovariance(3, 3), pv1 = tr->getCovariance(4, 4), pv2 = tr->getCovariance(5, 5);
+            if (tr->velocityUpdate(c.vel, c.vel_cov, vd2, vlogdet))
+                log_vel_nis_.row("%.6f,%d,%.6g,%d,%.6g,%.6g,%.6g,%.6g,%.6g,%.6g\n", now, tr->track_id, vd2, c.vel_n, pv0, pv1, pv2, c.vel_cov(0, 0), c.vel_cov(1, 1), c.vel_cov(2, 2));
+        }
+        rematchFeature(*tr, c, std::vector<float>(tr->obcstacleClipFeatures));
+        tr->last_confidence = 1.0f;
+        tr->snapshotPosterior();
+        rm_links_.set(c.box_id, tr->track_id, now);
+        ++rm_n_relink_;
+
+        const auto st = tr->getState();
+        umap::TrackFeedback f;
+        f.id = c.box_id;
+        f.state_time = now;
+        f.x[0] = st.position.x(); f.x[1] = st.position.y(); f.x[2] = st.position.z();
+        f.x[3] = st.velocity.x(); f.x[4] = st.velocity.y(); f.x[5] = st.velocity.z();
+        msg.tracks.push_back(f);
+        if (log_rm_events_.is_open())
+            log_rm_events_ << std::fixed << std::setprecision(6) << now << ',' << tr->track_id << ',' << c.box_id << ',' << rows[k].gap << ',' << rows[k].dist << ',' << rows[k].cos << ','
+                           << tx << ',' << ty << ',' << c.centroid_measurement.x() << ',' << c.centroid_measurement.y() << ',' << rows[k].llr_kin << ',' << rows[k].llr_app << '\n';
+        ROS_INFO("[Rematch] RELINK stamp=%.6f fine_id=%d coarse_id=%d where=%s gap=%.2f dist=%.2f cos=%.3f llr_kin=%.2f llr_app=%.2f", now, tr->track_id, c.box_id,
+                 tg.in_pool ? "pool" : "live", rows[k].gap, rows[k].dist, rows[k].cos, rows[k].llr_kin, rows[k].llr_app);
+        if (tg.in_pool) {
+            revived_pool_ids.push_back(tr->track_id);
+            pool_pairs.emplace_back(revived_from_pool.size(), cands[p.cand]);
+            revived_from_pool.push_back(tmp);
+        } else {
+            matched.emplace_back(static_cast<int>(tg.idx), cands[p.cand]);
+            id_mapping_[tr->track_id] = cands[p.cand];
+        }
+    }
+    rm_pool_.removeIf([&](const onboardDetector::ObstacleTracker &t) {
+        return std::find(revived_pool_ids.begin(), revived_pool_ids.end(), t.track_id) != revived_pool_ids.end();
+    });
+    for (const auto &pp : pool_pairs) {
+        trackers_.push_back(revived_from_pool[pp.first]);
+        matched.emplace_back(static_cast<int>(trackers_.size()) - 1, pp.second);
+        id_mapping_[trackers_.back().track_id] = pp.second;
+    }
+    relink_pub_.publish(msg);
 }
 
 /// @brief K6: one row per (track, candidate) pair inside the gate, after the assignment is known.

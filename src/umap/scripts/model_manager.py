@@ -130,6 +130,8 @@ class ModelManager:
         self.backbone_tf = T.Compose([
             T.Resize(256, interpolation=T.InterpolationMode.BICUBIC), T.CenterCrop(224),
             T.ToTensor(), T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+        # crop_mode maskfill_letterbox: the crop is already 224 x 224 (crop_ops.py), only tensor conversion and normalisation
+        self.letterbox_tf = T.Compose([T.ToTensor(), T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
         rospy.loginfo(f"Backbone {name} loaded.")
 
     def init_dump_backbones(self, names):
@@ -160,19 +162,25 @@ class ModelManager:
         """{backbone: (N, D) L2-normalised features or None} for the same crops."""
         return {n: m.extract_appearance_features_batch(images, boost=boost) for n, m in self.dump_models.items()}
 
-    def extract_appearance_features_batch(self, images, boost=True):
-        """Dispatch on the configured backbone. `boost` (halving) is CLIP-only, as in the pilot."""
+    def extract_appearance_features_batch(self, images, boost=True, letterboxed=False):
+        """Dispatch on the configured backbone. `boost` (halving) is CLIP-only, as in the pilot. letterboxed=True: the crops are the 224 x 224
+        maskfill_letterbox crops of crop_ops.py (DINO / ResNet only; CLIP ignores it)."""
         if self.backbone == "clip_vitb32":
             return self.extract_clip_features_batch(images, boost=boost)
-        return self.extract_backbone_features_batch(images)
+        return self.extract_backbone_features_batch(images, letterboxed=letterboxed)
 
-    def extract_backbone_features_batch(self, images):
+    def extract_backbone_features_batch(self, images, letterboxed=False):
         """DINOv2 / ResNet-50 features for a list of BGR crops, one forward pass, L2-normalised."""
         if not images:
             return np.empty((0, self.feature_dim), dtype=np.float32)
         try:
+            tf = self.backbone_tf
+            if letterboxed:
+                tf = getattr(self, "letterbox_tf", None)
+                if tf is None:   # dinov3 branch: its own preprocessing (direct 224 resize, same mean / std) has no letterbox variant
+                    raise RuntimeError("crop_mode maskfill_letterbox is not defined for backbone %s" % self.backbone)
             batch = torch.stack([
-                self.backbone_tf(PIL.Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB)))
+                tf(PIL.Image.fromarray(cv2.cvtColor(im, cv2.COLOR_BGR2RGB)))
                 for im in images]).to(self.device)
             with torch.no_grad():
                 f = self.backbone_model(batch).float()
