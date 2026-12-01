@@ -54,6 +54,15 @@
     <!-- Seeding constants of masktrack_node (empty = the node's defaults: erode_it and min_dist scaled by fx/605.33 from (2, 6), seed_quality 0.001 since 2026-11-24) and its diagnostic point set (default off). -->
     <arg name="masktrack_erode_it" default="" />
     <arg name="masktrack_seed_quality" default="" />
+    <!-- 2026-12-02 tuning (segfirst_node only; empty = code default): mask-size floor in valid px (500), claims before a track publishes (3), velocity sigma floor (0.10),
+         points for a no-mask detection (10), and umap_node/ground_z_max (0.10 m; also read by the legacy_udepth_thresh:=false U-depth path). -->
+    <arg name="segfirst_min_mask_px" default="" />
+    <arg name="segfirst_n_init" default="" />
+    <arg name="segfirst_v_min" default="" />       <!-- votes for a claim (3) -->
+    <arg name="segfirst_min_dist" default="" />    <!-- px between seeded corners (6 at fx 605, scaled) -->
+    <arg name="segfirst_sigma_floor" default="" />
+    <arg name="segfirst_n_min" default="" />
+    <arg name="ground_z_max" default="" />
     <arg name="masktrack_diag_static" default="false" />
     <!-- masktrack load shedding (2026-11-25): "true" (default, the base) = process the newest frame whose coarse message has arrived and drop the older queued frames (their messages go out as no-reading orphans); "false" = process every frame in order (the behaviour before 2026-11-25) -->
     <arg name="masktrack_shed" default="true" />
@@ -71,6 +80,7 @@
 
     <group ns="$(arg ns)">
         <rosparam command="load" file="$(find umap)/config/$(arg config)" />
+        <param name="umap_node/ground_z_max" value="$(arg ground_z_max)" type="double" unless="$(eval arg('ground_z_max') == '')" />
         <param name="legacy/velmeas" value="$(arg legacy_velmeas)" type="bool" unless="$(eval arg('legacy_velmeas') == '')" />
         <param name="legacy/dyntest" value="$(arg legacy_dyntest)" type="bool" unless="$(eval arg('legacy_dyntest') == '')" />
         <param name="dyntest/rule" value="$(arg dyntest_rule)" type="string" unless="$(eval arg('dyntest_rule') == '')" />
@@ -154,6 +164,12 @@
             <param name="diag" value="$(arg segfirst_diag)" type="bool" />
             <param name="seed_quality" value="$(arg masktrack_seed_quality)" type="double" unless="$(eval arg('masktrack_seed_quality') == '')" />
             <param name="erode_it" value="$(arg masktrack_erode_it)" type="int" unless="$(eval arg('masktrack_erode_it') == '')" />
+            <param name="min_mask_px" value="$(arg segfirst_min_mask_px)" type="int" unless="$(eval arg('segfirst_min_mask_px') == '')" />
+            <param name="n_init" value="$(arg segfirst_n_init)" type="int" unless="$(eval arg('segfirst_n_init') == '')" />
+            <param name="v_min" value="$(arg segfirst_v_min)" type="int" unless="$(eval arg('segfirst_v_min') == '')" />
+            <param name="min_dist" value="$(arg segfirst_min_dist)" type="int" unless="$(eval arg('segfirst_min_dist') == '')" />
+            <param name="sigma_floor" value="$(arg segfirst_sigma_floor)" type="double" unless="$(eval arg('segfirst_sigma_floor') == '')" />
+            <param name="n_min" value="$(arg segfirst_n_min)" type="int" unless="$(eval arg('segfirst_n_min') == '')" />
         </node>
     </group>
 </launch>

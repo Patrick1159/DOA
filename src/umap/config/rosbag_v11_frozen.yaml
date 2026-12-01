@@ -1,0 +1,104 @@
+# FROZEN SCOT on the REAL-ROBOT test bags (2026-11-30, Table 7): the method of the Arena pilot (config/arena_v11_rematch.yaml + the
+# pl27/pl29 launch args: segfirst front end, dyntest 1-of-1, DINOv2 crops maskfill_letterbox, LLR1 re-match) on the real D435 bags.
+# Built as rosbag_v11_base_vel_dyn.yaml (the real-camera config of the dev-bag runs) + exactly the METHOD differences of arena_v11_rematch.yaml:
+#   rematch_node SIMILARITY_THRESHOLD -2.0 / SIMILARITY_WEIGHT 0.0 (geometry-only ordinary association), the tracker_node/rematch and
+#   rematch_node/rematch blocks (LLR1, q_xy 0.221, image 640 x 480 = the D435 colour image too), legacy/nanbox false (accepted bug fix;
+#   0 boxes dropped on the dev bag). Camera fields (depth in mm, max_dist 4500, K 605.3/603.9, merge pixels at fx 605.3, frame names)
+#   stay those of the real camera; the arena config states that all its other differences are camera/sim specific. Output frames: the launch
+#   forces the optical frame (fixed R to the legacy benchmark frame downstream), as every real-bag run; MIN_OBSTACLE_Z stays the code default.
+# Launch: launch/pilot_v11_realbag_frozen.launch (adds crop_mode and the re-match appearance table of arena_v11.launch).
+# base + switch 1 + switch B (velocity significance test for the dynamic decision, 2026-11-24): rosbag_v11_base_vel.yaml with legacy/dyntest: true and nothing else.
+# Launch with legacy_velmeas:=true (masktrack_node); legacy/dyntest comes from this yaml (or the launch arg legacy_dyntest:=true). Header of the base_vel file follows.
+# base + switch 1 (tracked-point velocity measurement, 2026-11-24): rosbag_v11_base.yaml with legacy/velmeas: true and nothing else.
+# Launch with legacy_velmeas:=true (starts masktrack_node and the aggregator's velmeas mode). Original header follows.
+# SCOT v1.1 current BASE (2026-11-24) = step0 (v1 exactly) + (a) dataflow fix. Verdicts: .planning/2026-11-24-kf-controlled/step0_runs.md. (b1) dt, (b2) Q(dt) dropped; v1 Q/R/dt kept.
+umap_node:
+  threshold_point: 0.03
+  threshold_line: 4.8
+  min_length_line: 25
+  row_downsample: 1
+  max_dist: 4500.0
+  min_dist: 0.0
+  hist_size: 250
+  depth_factor: 1000.0
+  inverse_depth: false
+  enable_horizontal_merge: true
+  merge_horizontal_gap: 300
+  merge_max_row_gap: 30
+  merge_min_vertical_overlap_ratio: 0.1
+  enable_adaptive_horizontal_merge: true
+  adaptive_merge_min_gap: 20
+  adaptive_merge_max_gap: 300
+  adaptive_merge_near_ratio: 0.25
+  adaptive_merge_far_ratio: 0.85
+  camera_frame: "d400_depth_optical_frame"
+  camera:
+    fx: 605.3289184570312
+    fy: 603.8843994140625
+    cx: 325.57720947265625
+    cy: 242.66864013671875
+
+tracker_node:
+  DYNAMIC_IOU_THRESHOLD: 0.07
+  DYNAMIC_DIST_THRESHOLD: 2.5
+  iou_weight: 0.3
+  dist_weight: 0.7
+  UNMATCHED_PUBLISH_TIMEOUT: 0.7
+  EXPANSION_RATE: 0.5
+  MAX_TRACKER_AGE: 0.7
+  DYNAMIC_VELOCITY_THRESHOLD: 0.10
+  DYNAMIC_VELOCITY_MAX: 5.0
+  CANDIDATE_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_THRESHOLD: 0.10
+  SUSTAINED_VELOCITY_COUNT: 1
+  AVERAGE_DEPLACEMENT_THRESHOLD: 0.1
+  HISTORY_SIZE: 10
+  STATUS_HISTORY_SIZE: 3
+  MIN_CONSECUTIVE_FRAMES_FOR_STATUS_CHANGE: 1
+  COARSE_VIS_FRAME: "odom"
+  rematch:                     # as arena_v11_rematch.yaml
+    enable: true
+    T_lost: 5.0
+    v_max: 2.0
+    margin: 0.5
+    probation_s: 1.0
+
+rematch_node:
+  SIMILARITY_THRESHOLD: -2.0   # GEO-ONLY as arena_v11_rematch.yaml (was 0.35)
+  SIMILARITY_WEIGHT: 0.0       # GEO-ONLY as arena_v11_rematch.yaml (was 0.5)
+  IOU_THRESHOLD: -0.1
+  IOU_WEIGHT: 0.7
+  DISTANCE_THRESHOLD: 2.0
+  DISTANCE_WEIGHT: 0.5
+  MAX_TRACKER_AGE: 1.0
+  UNMATCHED_PUBLISH_TIMEOUT: 0.5
+  EXPANSION_RATE: 3.0
+  REMATCH_VIS_FRAME: "odom"
+  rematch:                     # as arena_v11_rematch.yaml (LLR1)
+    enable: true
+    T_lost: 5.0
+    v_max: 2.0
+    margin: 0.5
+    q_xy: 0.221
+    ema_alpha: 0.9
+    border_px: 2
+    image_w: 640               # D435 colour image (aligned depth) is 640 x 480 as well
+    image_h: 480
+
+# ---- Work package V (controlled KF iteration, 2026-11-24): everything above is v1's config, byte for byte
+# (rosbag_sweep_multi_candidate.yaml = the v1 baseline's rosparam_dump). Below: the legacy switches. true = exact v1
+# behaviour for that change (documented in include/umap/legacy_flags.h). The coarse outlier gate is off (kf/GATE_CHI2 0)
+# and confirmation is M=N=1 (code defaults). The v1.1 kf/* and rematch/* blocks of rosbag_v11_real.yaml are not present:
+# under all-true legacy flags none of them is read; under a partly false set the spec defaults apply (q_xy 1.0, q_z 0.05,
+# a_d/b_d/a_l/b_l 0.05/0.01/0.03/0.01 -- NOT tuned values), except where a run states otherwise.
+legacy:
+  dt: true
+  Q: true
+  R: true
+  update: true
+  dataflow: false   # (a) kept 2026-11-24: fine stage uses raw detections, observed only (user-approved bug fix)
+  cost: true
+  placeholder: true
+  nanbox: false     # as arena_v11_rematch.yaml (accepted bug fix; drops 0 boxes on the dev bag)
+  velmeas: true     # switch 1 ON (new switch: true = tracked-point velocity measurement fused in the fine stage, false = base)
+  dyntest: true    # switch B ON (legacy/dyntest: dynamic decision by the velocity significance test in the fine stage; needs legacy/velmeas, see dyntest.h)

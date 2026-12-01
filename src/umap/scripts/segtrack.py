@@ -25,7 +25,7 @@ import numpy as np
 import instsel as IS
 
 # ---- masktrack_node constants (copied, asserted equal in test_segtrack T0) ----
-MIN_MASK_VALID_PX = 500
+MIN_MASK_VALID_PX = 500         # valid (in range, above ground) pixels a mask needs; segfirst_node ~min_mask_px overrides it (2026-12-02 tuning)
 DEPTH_MARGIN = 0.3
 ZMIN = 0.2
 ERODE_K = 5
@@ -113,9 +113,10 @@ def size_ok(ext_g, max_h=MAX_H_EXTENT, max_v=MAX_V_EXTENT):
     return bool(ext_g[2] <= max_v and max(ext_g[0], ext_g[1]) <= max_h)
 
 
-def keep_mask(pts, stride=GRID, plane=None, min_px=MIN_MASK_VALID_PX):
+def keep_mask(pts, stride=GRID, plane=None, min_px=None):
     """The background filters of plan 3.4 for one mask. pts = lifted grid pixels of the mask AFTER range cut and ground removal (n, 3).
     Returns (reason, centre, extent): reason 'ok' | 'few_px' | 'size'."""
+    if min_px is None: min_px = MIN_MASK_VALID_PX
     if len(pts) * stride * stride < min_px:
         return 'few_px', None, None
     if not size_ok(gravity_extent(pts, None if plane is None else plane.up)):
@@ -194,12 +195,13 @@ def mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane, stat=stat_percentiles_cpu):
 
 
 # ------------------------------------------------------------------------------------------------- exclusive partition (plan section 12)
-def exclusive_partition(sels, areas, min_px=MIN_MASK_VALID_PX, min_frac=EXCL_MIN_FRAC, px_per_cell=GRID * GRID):
+def exclusive_partition(sels, areas, min_px=None, min_frac=EXCL_MIN_FRAC, px_per_cell=GRID * GRID):
     """Turn overlapping proposals into an exclusive segmentation, outermost first (the order of overlap resolution of Kirillov et al., CVPR 2019).
     sels: list of (h, w) bool arrays on the stride-GRID grid (the kept mask pixels: valid range, not ground); areas: their pixel areas (n_cells * px_per_cell).
     Order: area descending, ties by index. Each mask gets the cells not yet taken; a mask whose remaining pixels are < min_px or < min_frac of its own
     area is DROPPED and takes nothing (it was nested in outer masks). Returns (order, rem): `order` = indices of the surviving segments, outermost
     first; rem[j] = the exclusive cells of segment j."""
+    if min_px is None: min_px = MIN_MASK_VALID_PX
     idx = sorted(range(len(sels)), key=lambda j: (-areas[j], j))
     taken = None
     order, rem = [], {}
@@ -228,9 +230,10 @@ class Assoc:
     v_second: np.ndarray
 
 
-def associate(votes, tids, mask_z, mask_th, v_min=V_MIN, margin=DEPTH_MARGIN):
+def associate(votes, tids, mask_z, mask_th, v_min=None, margin=DEPTH_MARGIN):
     """Point-vote association (plan 3.1). votes (M, T) int: surviving labelled points of track tids[t] inside mask j; mask_z / mask_th (M,): median depth and
     thickness (optical z extent) of each mask, for the depth-band union rule."""
+    if v_min is None: v_min = V_MIN
     votes = np.asarray(votes)
     M = votes.shape[0]
     T = votes.shape[1] if votes.ndim == 2 else 0
