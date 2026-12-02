@@ -538,6 +538,46 @@ class Det:
     event: str
 
 
+def segments(pr, masks, exclusive=True, want_viz=False):
+    """Steps 2 and 2b of a frame (moved out of SegFirstCore.post unchanged, 2026-12-02, so the box-tracker ablation uses the same segments).
+    2: mask statistics on the stride-4 grid (range cut, ground removal, background filters); 2b: exclusive partition, outermost first (plan section 12):
+    only the surviving segments vote, seed, claim and birth. Writes n_masks_raw, n_after_range_ground, n_after_size, ms_stats, n_nested_dropped, n_segments,
+    ms_part into pr.fr. Returns (mg, kept, kinfo, kept_pre, dg_reason, vz_sel); vz_sel only when want_viz, else None."""
+    xyz, ug, vg, dg, valid, plane, H, Wd, fr = pr.xyz, pr.ug, pr.vg, pr.dg, pr.valid, pr.plane, pr.H, pr.Wd, pr.fr
+    fr['n_masks_raw'] = masks.n
+    vz_sel = None
+    t_s = time.time()
+    mg = masks.grid() if masks.n else np.zeros((0,) + dg.shape, bool)
+    kept, kinfo, n_rg, dg_reason = mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane, getattr(masks, 'stat_percentiles', stat_percentiles_cpu))
+    fr.update(n_after_range_ground=n_rg, n_after_size=len(kept))
+    fr['ms_stats'] = 1000 * (time.time() - t_s)
+    t_p = time.time()
+    kept_pre = list(kept)
+    if exclusive and kept:
+        order, rem = exclusive_partition([kinfo[j]['sel'] for j in kept], [kinfo[j]['px'] for j in kept])
+        fr['n_nested_dropped'] = len(kept) - len(order)
+        if want_viz:
+            vz_sel = [rem[o] for o in order]             # the exclusive cells of each surviving segment, outermost first
+        kept = [kept[i] for i in order]                  # outermost first
+        for r_, j in enumerate(kept):
+            ki = kinfo[j]
+            rm = rem[order[r_]]
+            if int(rm.sum()) != int(ki['sel'].sum()):    # part of the mask was taken by an outer one: geometry from the remaining pixels only
+                pts = xyz[rm]
+                iu = np.nonzero(rm.any(axis=0))[0]
+                iv = np.nonzero(rm.any(axis=1))[0]
+                ki.update(pts=pts, px=len(pts) * GRID * GRID, z=float(np.median(pts[:, 2])),
+                          box=(max(ug[iu[0]] - GRID // 2, 0), max(vg[iv[0]] - GRID // 2, 0), min(ug[iu[-1]] + GRID // 2, Wd), min(vg[iv[-1]] + GRID // 2, H)))
+                ki['centre'], ki['extent'] = mask_geometry(pts)
+    else:
+        fr['n_nested_dropped'] = 0
+    if want_viz and vz_sel is None:
+        vz_sel = [kinfo[j]['sel'] for j in kept]
+    fr['n_segments'] = len(kept)
+    fr['ms_part'] = 1000 * (time.time() - t_p)
+    return mg, kept, kinfo, kept_pre, dg_reason, vz_sel
+
+
 @dataclasses.dataclass
 class FrameOut:
     stamp: float
@@ -666,43 +706,12 @@ class SegFirstCore:
         ps, table = self.ps, self.table
         rows, dets = [], []
         fr = pr.fr
-        fr['n_masks_raw'] = masks.n
-        vz_fail, vz_sel = pr.vz_fail, None
+        vz_fail = pr.vz_fail
 
-        # 2. mask statistics on the stride-4 grid: range cut, ground removal, background filters
-        t_s = time.time()
-        mg = masks.grid() if masks.n else np.zeros((0,) + dg.shape, bool)
-        kept, kinfo, n_rg, dg_reason = mask_stats(mg, valid, xyz, ug, vg, Wd, H, plane, getattr(masks, 'stat_percentiles', stat_percentiles_cpu))
-        fr.update(n_after_range_ground=n_rg, n_after_size=len(kept))
-        fr['ms_stats'] = 1000 * (time.time() - t_s)
-
-        # 2b. exclusive partition, outermost first (plan section 12): only the surviving segments vote, seed, claim and birth
-        t_p = time.time()
-        kept_pre = list(kept)
-        if self.exclusive and kept:
-            order, rem = exclusive_partition([kinfo[j]['sel'] for j in kept], [kinfo[j]['px'] for j in kept])
-            fr['n_nested_dropped'] = len(kept) - len(order)
-            if self.want_viz:
-                vz_sel = [rem[o] for o in order]             # the exclusive cells of each surviving segment, outermost first
-            kept = [kept[i] for i in order]                  # outermost first
-            for r_, j in enumerate(kept):
-                ki = kinfo[j]
-                rm = rem[order[r_]]
-                if int(rm.sum()) != int(ki['sel'].sum()):    # part of the mask was taken by an outer one: geometry from the remaining pixels only
-                    pts = xyz[rm]
-                    iu = np.nonzero(rm.any(axis=0))[0]
-                    iv = np.nonzero(rm.any(axis=1))[0]
-                    ki.update(pts=pts, px=len(pts) * GRID * GRID, z=float(np.median(pts[:, 2])),
-                              box=(max(ug[iu[0]] - GRID // 2, 0), max(vg[iv[0]] - GRID // 2, 0), min(ug[iu[-1]] + GRID // 2, Wd), min(vg[iv[-1]] + GRID // 2, H)))
-                    ki['centre'], ki['extent'] = mask_geometry(pts)
-        else:
-            fr['n_nested_dropped'] = 0
+        # 2 + 2b. mask statistics and the exclusive partition (shared with the box-tracker ablation, boxtrack.py)
+        mg, kept, kinfo, kept_pre, dg_reason, vz_sel = segments(pr, masks, self.exclusive, self.want_viz)
         if self.diag:
             dg_nested = {j for j in kept_pre if j not in kept}
-        if self.want_viz and vz_sel is None:
-            vz_sel = [kinfo[j]['sel'] for j in kept]
-        fr['n_segments'] = len(kept)
-        fr['ms_part'] = 1000 * (time.time() - t_p)
 
         # 3. votes
         t_a = time.time()

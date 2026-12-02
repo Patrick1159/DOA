@@ -81,6 +81,18 @@ class SegFirstNode:
                                     sigma_floor=rospy.get_param('~sigma_floor', ST.SIGMA_FLOOR), erode_it=rospy.get_param('~erode_it', None), min_dist=rospy.get_param('~min_dist', None),
                                     seed_quality=float(rospy.get_param('~seed_quality', 0.001)), ground_z_max=ground_z_max,
                                     n_init=int(rospy.get_param('~n_init', ST.N_INIT)), absorb=bool(rospy.get_param('~absorb', True)), diag=self.diag)   # F1 / F2 (plan section 14)
+        self.tracker = str(rospy.get_param('~tracker', 'points'))
+        if self.tracker == 'box':      # 2026-12-02 ablation row 1: same segments, SORT-style KF tracker instead of the labelled points (boxtrack.py)
+            import boxtrack as BT
+            self.diag = self.viz = False
+            self.core = BT.BoxTrackCore(fx, fy, cx, cy, zmax, max_track_age=max_age, n_init=int(rospy.get_param('~n_init', ST.N_INIT)), ground_z_max=ground_z_max,
+                                        q=float(rospy.get_param('~box_q', BT.Q_DEFAULT)), r=float(rospy.get_param('~box_r', BT.R_DEFAULT)),
+                                        sigma_v0=float(rospy.get_param('~box_sigma_v0', BT.SIGMA_V0)), vel_mode=str(rospy.get_param('~box_vel', 'kf')),
+                                        W=self.W, sigma_floor=float(rospy.get_param('~sigma_floor', ST.SIGMA_FLOOR)))
+            rospy.loginfo('[segfirst] tracker=box (ablation row 1): vel=%s q=%.3f r=%.3f sigma_v0=%.2f n_init=%d W=%.2f', self.core.vel_mode, self.core.q, self.core.r,
+                          self.core.sigma_v0, self.core.n_init, self.core.W)
+        elif self.tracker != 'points':
+            raise ValueError('segfirst_node ~tracker must be points or box, got %r' % self.tracker)
         log_dir = rospy.get_param('~log_dir', rospy.get_param('kf_log/DIR', ''))
         self.logs = self.slog = self.dlog = None
         self.dq = queue.Queue()
