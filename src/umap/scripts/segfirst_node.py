@@ -75,7 +75,7 @@ class SegFirstNode:
         self.ground_frame = rospy.get_param('umap_node/ground_frame', 'odom')
         self.ground_z_offset = float(rospy.get_param('umap_node/ground_z_offset', 0.0))
         max_age = float(rospy.get_param('tracker_node/MAX_TRACKER_AGE', 0.7))
-        ST.V_MIN = int(rospy.get_param('~v_min', ST.V_MIN))   # 2026-12-02 tuning: votes for a claim, module default 3
+        ST.V_MIN = int(rospy.get_param('~v_min', ST.V_MIN))   # votes for a claim; module default V_MIN (2, tuned 2026-12-03)
         ST.MIN_MASK_VALID_PX = int(rospy.get_param('~min_mask_px', ST.min_mask_px_for(fx)))   # mask-size floor (valid px): 500 at FX_REF, scaled by (fx/FX_REF)^2 (2026-12-02); ~min_mask_px overrides
         self.core = ST.SegFirstCore(fx, fy, cx, cy, zmax, W=self.W, max_track_age=max_age, n_pub_min=self.n_pub_min,
                                     sigma_floor=rospy.get_param('~sigma_floor', ST.SIGMA_FLOOR), erode_it=rospy.get_param('~erode_it', None), min_dist=rospy.get_param('~min_dist', None),

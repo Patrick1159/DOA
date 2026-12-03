@@ -43,7 +43,7 @@ W_DEFAULT, SPAN_FRAC, N_PUB_MIN, SIGMA_FLOOR = 0.3, 0.8, 10, 0.10
 MAD_SCALE = 1.4826
 KEEP_NO_MASK_S = 0.5
 # ---- new in segfirst (plan 3.1, 3.2, 3.4) ----
-V_MIN = 3                       # votes for a claim (smallest count for which a plurality is not one stray point; not tuned)
+V_MIN = 2                       # votes for a claim; tuned 2026-12-03 on the real dev bag (multi_3_occlusion, IDF1 0.654 -> 0.751 vs 3, replay reproduced; same rule as the baselines). 1 = one stray point claims
 GRID, GRID_OFF = 4, 2           # stride-4 grid of pixel positions (GRID_OFF + GRID * i) for mask statistics
 GROUND_Z_MAX = 0.10             # m above the ground plane (item C, = umap_node/ground_z_max)
 MAX_V_EXTENT, MAX_H_EXTENT = 2.5, 2.0   # a mask taller / wider than this in the gravity frame is background (prior on movers; not tuned)
