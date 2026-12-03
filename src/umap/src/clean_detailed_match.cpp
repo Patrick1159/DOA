@@ -68,6 +68,7 @@ rematchNode::rematchNode(ros::NodeHandle &nh) : nh_(nh), tf_listener_(tf_buffer_
     nh_.param("rematch_node/rematch/v_max", rm_.v_max, 2.0);
     nh_.param("rematch_node/rematch/margin", rm_.margin, 0.5);
     nh_.param("rematch_node/rematch/q_xy", rm_.q_xy, 0.22);
+    nh_.param("rematch_node/rematch/log_prior_odds", rm_.log_prior_odds, 0.0);
     nh_.param("rematch_node/rematch/app_calib_file", rm_app_calib_file_, std::string(""));
     nh_.param("rematch_node/rematch/ema_alpha", rm_.ema_alpha, 0.9);
     nh_.param("rematch_node/rematch/border_px", rm_.border_px, 2.0);
@@ -116,8 +117,8 @@ rematchNode::rematchNode(ros::NodeHandle &nh) : nh_(nh), tf_listener_(tf_buffer_
             ROS_ERROR("[Rematch] re-match appearance table '%s' missing or unreadable: relink score uses the kinematic LLR only", rm_app_calib_file_.c_str());
         else
             ROS_INFO("[Rematch] re-match appearance table loaded: %zu points from %s", rm_calib_.s.size(), rm_app_calib_file_.c_str());
-        ROS_INFO("[Rematch] re-match ON (LLR score): T_lost=%.2f s v_max=%.2f m/s margin=%.2f m q_xy=%.4f llr_app_clip=%.1f ema_alpha=%.2f border_px=%.1f image=%dx%d",
-                 rm_.T_lost, rm_.v_max, rm_.margin, rm_.q_xy, rematch_params_.LLR_APP_CLIP, rm_.ema_alpha, rm_.border_px, rm_.image_w, rm_.image_h);
+        ROS_INFO("[Rematch] re-match ON (LLR score): T_lost=%.2f s v_max=%.2f m/s margin=%.2f m q_xy=%.4f log_prior_odds=%.2f llr_app_clip=%.1f ema_alpha=%.2f border_px=%.1f image=%dx%d",
+                 rm_.T_lost, rm_.v_max, rm_.margin, rm_.q_xy, rm_.log_prior_odds, rematch_params_.LLR_APP_CLIP, rm_.ema_alpha, rm_.border_px, rm_.image_w, rm_.image_h);
     }
     ROS_INFO("Rematch node initialized (M-of-N confirm M=%d N=%d, gate chi2=%.2f beta=%.3f llr_app_clip=%.1f use_appearance=%d kf q_xy=%.3f q_z=%.3f gravity_frame='%s' output_frame='%s' kf_log='%s').",
              rematch_params_.CONFIRM_M, rematch_params_.CONFIRM_N,

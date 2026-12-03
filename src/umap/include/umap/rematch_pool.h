@@ -28,6 +28,7 @@ struct Params {
     double margin = 0.5;       ///< m added to the reach radius
     double probation_s = 1.0;  ///< s after birth an unlatched coarse track may be a probation entry
     double q_xy = 0.22;        ///< m^2/s^3, white-noise-acceleration intensity of the relink prediction (LLR1; DEV MLE 2026-11-27)
+    double log_prior_odds = 0.0;  ///< log prior odds that an in-reach candidate is the target; accept iff LLR + log_prior_odds >= 0 (Bayes decision). 0 = frozen behaviour (2026-12-03)
     double ema_alpha = 0.9;    ///< weight on the stored feature
     double border_px = 2.0;    ///< a box closer than this to the image border is not clean
     int image_w = 0, image_h = 0;  ///< 0 = every box is clean

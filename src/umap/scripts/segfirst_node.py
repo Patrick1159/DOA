@@ -76,11 +76,23 @@ class SegFirstNode:
         self.ground_z_offset = float(rospy.get_param('umap_node/ground_z_offset', 0.0))
         max_age = float(rospy.get_param('tracker_node/MAX_TRACKER_AGE', 0.7))
         ST.V_MIN = int(rospy.get_param('~v_min', ST.V_MIN))   # 2026-12-02 tuning: votes for a claim, module default 3
-        ST.MIN_MASK_VALID_PX = int(rospy.get_param('~min_mask_px', ST.MIN_MASK_VALID_PX))   # 2026-12-02 tuning: mask-size floor (valid px), module default 500
+        ST.MIN_MASK_VALID_PX = int(rospy.get_param('~min_mask_px', ST.min_mask_px_for(fx)))   # mask-size floor (valid px): 500 at FX_REF, scaled by (fx/FX_REF)^2 (2026-12-02); ~min_mask_px overrides
         self.core = ST.SegFirstCore(fx, fy, cx, cy, zmax, W=self.W, max_track_age=max_age, n_pub_min=self.n_pub_min,
                                     sigma_floor=rospy.get_param('~sigma_floor', ST.SIGMA_FLOOR), erode_it=rospy.get_param('~erode_it', None), min_dist=rospy.get_param('~min_dist', None),
                                     seed_quality=float(rospy.get_param('~seed_quality', 0.001)), ground_z_max=ground_z_max,
                                     n_init=int(rospy.get_param('~n_init', ST.N_INIT)), absorb=bool(rospy.get_param('~absorb', True)), diag=self.diag)   # F1 / F2 (plan section 14)
+        self.tracker = str(rospy.get_param('~tracker', 'points'))
+        if self.tracker == 'box':      # 2026-12-02 ablation row 1: same segments, SORT-style KF tracker instead of the labelled points (boxtrack.py)
+            import boxtrack as BT
+            self.diag = self.viz = False
+            self.core = BT.BoxTrackCore(fx, fy, cx, cy, zmax, max_track_age=max_age, n_init=int(rospy.get_param('~n_init', ST.N_INIT)), ground_z_max=ground_z_max,
+                                        q=float(rospy.get_param('~box_q', BT.Q_DEFAULT)), r=float(rospy.get_param('~box_r', BT.R_DEFAULT)),
+                                        sigma_v0=float(rospy.get_param('~box_sigma_v0', BT.SIGMA_V0)), vel_mode=str(rospy.get_param('~box_vel', 'kf')),
+                                        W=self.W, sigma_floor=float(rospy.get_param('~sigma_floor', ST.SIGMA_FLOOR)))
+            rospy.loginfo('[segfirst] tracker=box (ablation row 1): vel=%s q=%.3f r=%.3f sigma_v0=%.2f n_init=%d W=%.2f', self.core.vel_mode, self.core.q, self.core.r,
+                          self.core.sigma_v0, self.core.n_init, self.core.W)
+        elif self.tracker != 'points':
+            raise ValueError('segfirst_node ~tracker must be points or box, got %r' % self.tracker)
         log_dir = rospy.get_param('~log_dir', rospy.get_param('kf_log/DIR', ''))
         self.logs = self.slog = self.dlog = None
         self.dq = queue.Queue()
@@ -97,9 +109,9 @@ class SegFirstNode:
             self.slog = gzip.open(os.path.join(log_dir, 'segfirst_shed.csv.gz'), 'wt', compresslevel=4)
             self.slog.write('stamp,processed_stamp,queue_len\n')
             rospy.on_shutdown(self._close)
-        rospy.loginfo('[segfirst] fx=%.2f zmax=%.2f m ground_removal=%s (z_max %.2f, frame %s, offset %.2f) max_track_age=%.2f mask_mode=%s erode_it=%d min_dist=%d',
+        rospy.loginfo('[segfirst] fx=%.2f zmax=%.2f m ground_removal=%s (z_max %.2f, frame %s, offset %.2f) max_track_age=%.2f mask_mode=%s erode_it=%d min_dist=%d min_mask_px=%d',
                       fx, zmax, self.ground_removal, ground_z_max, self.ground_frame, self.ground_z_offset, max_age, self.mask_mode, self.core.erode_it,
-                      self.core.min_dist)
+                      self.core.min_dist, ST.MIN_MASK_VALID_PX)
 
         self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         from config_manager import ExtractorConfig

@@ -62,6 +62,9 @@
     <arg name="segfirst_min_dist" default="" />    <!-- px between seeded corners (6 at fx 605, scaled) -->
     <arg name="segfirst_sigma_floor" default="" />
     <arg name="segfirst_n_min" default="" />
+    <!-- 2026-12-02 ablation row 1 (segfirst_node only): "points" = SCOT (KLT point identity + point velocity); "box" = boxtrack.py, a SORT-style KF tracker on the same segments' 3-D centres (no points). -->
+    <arg name="segfirst_tracker" default="points" />
+    <arg name="segfirst_box_vel" default="kf" />       <!-- tracker box only: velocity reading kf (KF velocity + covariance) | window (SCOT's reading rule on the box centre) -->
     <arg name="ground_z_max" default="" />
     <arg name="masktrack_diag_static" default="false" />
     <!-- masktrack load shedding (2026-11-25): "true" (default, the base) = process the newest frame whose coarse message has arrived and drop the older queued frames (their messages go out as no-reading orphans); "false" = process every frame in order (the behaviour before 2026-11-25) -->
@@ -170,6 +173,8 @@
             <param name="min_dist" value="$(arg segfirst_min_dist)" type="int" unless="$(eval arg('segfirst_min_dist') == '')" />
             <param name="sigma_floor" value="$(arg segfirst_sigma_floor)" type="double" unless="$(eval arg('segfirst_sigma_floor') == '')" />
             <param name="n_min" value="$(arg segfirst_n_min)" type="int" unless="$(eval arg('segfirst_n_min') == '')" />
+            <param name="tracker" value="$(arg segfirst_tracker)" />
+            <param name="box_vel" value="$(arg segfirst_box_vel)" />
         </node>
     </group>
 </launch>

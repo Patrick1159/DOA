@@ -34,7 +34,7 @@ class T1T2Associate(unittest.TestCase):
         self.assertFalse(A.merges)
 
     def test_t2_birth_below_vmin(self):
-        votes = np.array([[2, 1], [0, 0]])
+        votes = np.array([[ST.V_MIN - 1, 1], [0, 0]])      # top vote one below V_MIN
         A = ST.associate(votes, [5, 7], np.array([2.0, 3.0]), np.array([0.4, 0.4]))
         self.assertEqual(A.births, [0, 1])
         self.assertEqual(A.primary, {})
@@ -878,6 +878,14 @@ class PrePostEqualsProcess(unittest.TestCase):
     def test_non_exclusive(self):
         self._run(4, n_init=1, absorb=False, exclusive=False)
 
+
+
+class MinMaskScale(unittest.TestCase):
+    def test_floor_scales_with_focal_length_squared(self):
+        self.assertEqual(ST.min_mask_px_for(ST.FX_REF), ST.MIN_MASK_VALID_PX)
+        self.assertEqual(ST.min_mask_px_for(337.0), int(round(500 * (337.0 / ST.FX_REF) ** 2)))   # Arena camera: 155
+        self.assertEqual(ST.min_mask_px_for(2 * ST.FX_REF), 4 * ST.MIN_MASK_VALID_PX)
+        self.assertGreaterEqual(ST.min_mask_px_for(1.0), 1)
 
 if __name__ == '__main__':
     unittest.main()

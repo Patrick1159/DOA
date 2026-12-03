@@ -594,7 +594,7 @@ void rematchNode::rematchFeature(onboardDetector::ObstacleTracker &tr, const Obs
 /// >= UNMATCHED_PUBLISH_TIMEOUT, and every pool entry. A pair is feasible iff the target's reach disk (posterior position at its last update, gap = stamp -
 /// last update, xy) holds the candidate measurement (hard physical bound). Score (LLR1, plan 2026-11-27) = LLR_kin + LLR_app: LLR_kin = kinematic LLR of the
 /// candidate under the target's posterior snapshot propagated over the gap (white-noise acceleration q_xy) against a uniform density over the reach disk;
-/// LLR_app = calibrated appearance LLR of the cosine (0 if a feature is not 384-d or no table). Munkres on -score, accepted iff score > 0.
+/// LLR_app = calibrated appearance LLR of the cosine (0 if a feature is not 384-d or no table). Munkres on -score, accepted iff score + rematch/log_prior_odds >= 0.
 void rematchNode::rematchRelink(const std::vector<ObstacleMeasureFeature> &obs, std::vector<std::pair<int, int>> &matched, double now) {
     rm_pool_.expire(now, rm_.T_lost);
     rm_links_.expire(now, rm_.T_lost);
@@ -667,7 +667,7 @@ void rematchNode::rematchRelink(const std::vector<ObstacleMeasureFeature> &obs, 
             feas[k] = (r.in_reach && kin.ok) ? 1 : 0;
         }
     }
-    const auto acc = umap::rematch::assignThreshold(nC, nT, cosv, feas, 0.0);   // cosv holds the LLR score: accept iff score >= 0
+    const auto acc = umap::rematch::assignThreshold(nC, nT, cosv, feas, -rm_.log_prior_odds);   // cosv holds the LLR score: accept iff score + log prior odds >= 0 (0 = frozen)
     std::vector<char> accepted(rows.size(), 0);
     for (const auto &p : acc) accepted[static_cast<size_t>(p.cand) * nT + p.target] = 1;
 
