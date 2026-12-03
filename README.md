@@ -1,3 +1,10 @@
+> **Retired (2026-12-03).** DOA is the previous generation of this work. The method of the SCOT paper now lives in
+> [Patrick1159/SCOT](https://github.com/Patrick1159/SCOT) (perception front end + static channel, history continued from
+> `paper/scot-frontend`), and the evaluation framework in [Patrick1159/simulation_framework](https://github.com/Patrick1159/simulation_framework).
+> Final states are kept as tags `final/*`: `final/scot-frontend` (eb27e18, frozen parameters), `final/scot-frontend-main-table` (16e1fbe),
+> `final/ablation-row1` (2d743bb), `final/v2-umap` (f75c233, static channel + ScotTrack messages used by all runs before the migration),
+> `final/v2-tracker` (b482d8b), `final/v1.1` (83f255f), `final/segfirst` (3e8723c). No new work goes here.
+
 # DOA - Dynamic Obstacle Avoidance
 
 深度相机+视觉特征融合的动态障碍物检测与跟踪系统，用于移动机器人导航。
